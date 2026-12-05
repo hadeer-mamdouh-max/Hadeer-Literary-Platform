@@ -6,12 +6,13 @@
   "workspaces": [
     "apps/web",
     "apps/api",
-    "packages/types"
+    "packages/types",
+    "packages/db"
   ],
   "scripts": {
     "dev": "concurrently -k -n \"api,web\" -c \"cyan,magenta\" \"npm run dev --workspace=@hadeer/api\" \"npm run dev --workspace=@hadeer/web\"",
-    "build": "npm run build --workspace=@hadeer/types && npm run build --workspace=@hadeer/api && npm run build --workspace=@hadeer/web",
-    "typecheck": "npm run typecheck --workspace=@hadeer/types && npm run typecheck --workspace=@hadeer/api && npm run typecheck --workspace=@hadeer/web",
+    "build": "npm run build --workspace=@hadeer/types && npm run build --workspace=@hadeer/db && npm run build --workspace=@hadeer/api && npm run build --workspace=@hadeer/web",
+    "typecheck": "npm run typecheck --workspace=@hadeer/types && npm run typecheck --workspace=@hadeer/db && npm run typecheck --workspace=@hadeer/api && npm run typecheck --workspace=@hadeer/web",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
