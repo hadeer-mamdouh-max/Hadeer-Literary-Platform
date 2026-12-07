@@ -5,7 +5,11 @@
 ### (المنصة الأدبية ودار النشر المستقلة)
 
 > **Document Status**: Official Architecture Baseline — Approved for Phase 3 Implementation  
-> **Supersedes / Modifies**: Select provisions of `docs/architecture/PHASE_0_BLUEPRINT.md` (specifically ADR-02, ADR-03, Section 3, Section 4)  
+>
+> **Supersedes / Modifies**: `docs/architecture/PHASE_0_BLUEPRINT.md` provisions **ADR-02**, **ADR-03**, **Section 3**, and **Section 4** only. Other Blueprint ADRs and provisions retain their status unless explicitly superseded or modified by this Baseline or by `docs/architecture/ARCHITECTURE_CLARIFICATIONS.md`.
+>
+> **Phase-Numbering Authority**: Current project roadmap and phase numbering are governed by **Section 9 (Phases 3–15)** of this Baseline. `PHASE_0_BLUEPRINT.md` Section 19's phase numbering and roadmap are historical for current phase assignment and implementation planning; every future implementation task must identify the target phase using this Baseline's exact phase number and exact phase title.
+>
 > **Engineering Authority**: Lead Software Architect, Systems Architect & Database Modeler  
 > **Target Database Engine**: PostgreSQL 16+ with Drizzle ORM (`drizzle-kit` reviewed SQL migrations)  
 > **Scope**: Master Architecture Decision Register, Metamodel, Relational Data Specification, State Engines, Security Governance, and Invariants Register
@@ -55,7 +59,7 @@ This register reconciles the original Phase 0 decisions with the consolidated ar
 | **ADR-08** | Code-Defined Capabilities & Scoped Workflow Assignments                            |          **Approved**          | Capabilities are static string literals in code. Roles are stored in the DB. Granular access is enforced via explicit editorial workflow assignments, avoiding dynamic ABAC over-engineering.                                             |
 | **ADR-09** | Three-Level Contributions & Comprehensive Rights Agreements                        |          **Approved**          | Attribution (`contributions`) supports exactly three levels: Work, Expression, and Edition, with immutable `credited_name` snapshots. `rights_agreements` captures legal licensing across all three levels with explicit XOR constraints. |
 | **ADR-10** | Three-Axis State Engine (Publication, Visibility, Service)                         |          **Approved**          | Separates editorial status (`publication_status`), site presentation (`visibility_scope`), and commercial/interactive capabilities (`service_state`).                                                                                     |
-| **ADR-11** | Tamper-Evident Cryptographic Audit Ledger                                          |          **Approved**          | Implements an append-only, SHA-256 chained audit table (`audit_ledger`) where `UPDATE` and `DELETE` are revoked at the PostgreSQL role level.                                                                                             |
+| **ADR-11** | Tamper-Evident Cryptographic Audit Ledger                                          |          **Approved**          | Implements an append-only, SHA-256 chained audit table (`audit_ledger`) under a three-role PostgreSQL privilege model (`migrator`, `app`, dedicated `NOLOGIN` function owner): `app` has `SELECT` only and writes exclusively via a `VOLATILE` `SECURITY DEFINER` function with a hardened `search_path`. |
 | **ADR-12** | Multi-Translation Primary Designator                                               |          **Approved**          | Supports multiple translations per target language while enforcing a single canonical primary translation via a partial unique index.                                                                                                     |
 | **ADR-13** | Normalized Language Registry + JSONB Specialist Portfolios                         |          **Approved**          | Rejects separate profile tables per profession. Queryable languages are normalized (`person_languages`); narrative credentials live in validated JSONB.                                                                                   |
 | **ADR-14** | Future Commerce & Deliverable Financial Architecture                               |          **Deferred**          | Commerce, component allocations, contributor compensation models, and dual-mode entitlements are fully architected herein; migrations deferred to Phase 12.                                                                               |
@@ -144,10 +148,13 @@ CREATE TABLE users (
     locked_until TIMESTAMPTZ,
     last_login_at TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT chk_users_reader_no_person CHECK (user_type <> 'READER' OR person_id IS NULL)
 );
 CREATE INDEX idx_users_email_status ON users(email, account_status);
 ```
+
+- **Reader/Person Constraint Behavior (`chk_users_reader_no_person`)**: Permits `('READER', NULL)`, `('STAFF', NULL)`, and `('STAFF', non-NULL)`, while rejecting `('READER', non-NULL)`. It enforces the reader-account side of **AIR-06** without requiring every `STAFF` account to reference a `Person` record and does not prevent standalone records from existing in `persons`.
 
 #### Table: `platform_owner` (Singleton Invariant)
 
@@ -252,8 +259,8 @@ CREATE INDEX idx_org_memberships_person ON organization_memberships(person_id);
 ```sql
 CREATE TABLE audit_ledger (
     sequence_number BIGSERIAL PRIMARY KEY,
-    occurred_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    actor_user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    occurred_at TIMESTAMPTZ NOT NULL,
+    actor_user_id UUID REFERENCES users(id) ON DELETE RESTRICT,
     actor_type VARCHAR(30) NOT NULL CHECK (actor_type IN ('PLATFORM_OWNER', 'STAFF_USER', 'READER_USER', 'SYSTEM_INTERNAL', 'PAYMENT_WEBHOOK')),
     action VARCHAR(100) NOT NULL,
     entity_type VARCHAR(50) NOT NULL,
@@ -262,14 +269,23 @@ CREATE TABLE audit_ledger (
     ip_address INET,
     user_agent TEXT,
     previous_hash CHAR(64) NOT NULL,
-    current_hash CHAR(64) NOT NULL
+    current_hash CHAR(64) NOT NULL,
+    CONSTRAINT chk_audit_ledger_actor_integrity CHECK (
+        actor_type NOT IN ('PLATFORM_OWNER', 'STAFF_USER', 'READER_USER')
+        OR actor_user_id IS NOT NULL
+    )
 );
 CREATE INDEX idx_audit_ledger_entity ON audit_ledger(entity_type, entity_id);
 CREATE INDEX idx_audit_ledger_actor ON audit_ledger(actor_user_id, occurred_at);
-
--- Immutability Contract: Revoke modification privileges from application user
-REVOKE UPDATE, DELETE, TRUNCATE ON audit_ledger FROM PUBLIC;
 ```
+
+- **Actor Referential Integrity (`N-01`)**: `actor_user_id` uses `ON DELETE RESTRICT` (never `ON DELETE SET NULL`) to preserve audit history and prevent deletion of any referenced actor account. Allowing `SET NULL` would mutate historical audit rows and invalidate their SHA-256 hash chain.
+- **Database-Managed `occurred_at` (`D-03`)**: `occurred_at` is `TIMESTAMPTZ NOT NULL` with **no column-level default** (no `DEFAULT CURRENT_TIMESTAMP`). The approved `VOLATILE` `SECURITY DEFINER` append function captures `clock_timestamp()` exactly once per audit event and uses that same captured value for both SHA-256 hash serialization and row insertion, preventing a column default from substituting `transaction_timestamp()` or diverging from the hashed timestamp.
+- **Three-Role Privilege Model & `SECURITY DEFINER` Hardening (`D-01`)**:
+  - **`migrator` (Migration Role)**: Performs schema and migration operations via `MIGRATION_DATABASE_URL` and owns `audit_ledger`; never used by runtime services.
+  - **`app` (Runtime Role)**: Used by the Express application via `DATABASE_URL`; receives `SELECT` on `audit_ledger`, receives **no** direct `INSERT`, `UPDATE`, `DELETE`, or `TRUNCATE` privileges on `audit_ledger`, must not own `audit_ledger` or the append function, and must not inherit membership in privileged roles.
+  - **Dedicated `NOLOGIN` Function-Owner Role**: Owns the `VOLATILE` `SECURITY DEFINER` audit-append function and receives only the minimum privileges required by that function (`INSERT` and necessary `SELECT` on `audit_ledger`, plus required sequence privileges).
+  - **Function Execution & Mandatory `search_path` Hardening**: `EXECUTE` on the append function is revoked from `PUBLIC` and granted solely to `app`. Every `SECURITY DEFINER` function **must** explicitly set a trusted, fixed `search_path` with `pg_catalog` first, schema-qualify all database object references inside the body, and never resolve objects from schemas writable by untrusted roles. Because `SECURITY DEFINER` executes with its owner's privileges, omitting a fixed trusted `search_path` or schema qualification would allow object-resolution hijacking via untrusted writable schemas, enabling privilege escalation under elevated function-owner rights. (See `docs/architecture/ARCHITECTURE_CLARIFICATIONS.md` for full D-01/D-03 serialization and isolation rules.)
 
 #### Table: `job_queue` (PostgreSQL Native ACID Task Dispatcher)
 
@@ -989,9 +1005,9 @@ export type Capability = (typeof CAPABILITIES)[number];
 1. **AIR-01 (Singleton Platform Owner)**: The platform shall contain strictly zero or one Platform Owner account at all times. Enforced via `CHECK (id = TRUE)` on table `platform_owner`.
 2. **AIR-02 (Immutable Published Attribution)**: When a `Person` updates their display name or bio, existing `contributions.credited_name` records on published Works, Expressions, and Editions must remain unchanged.
 3. **AIR-03 (Single Primary Translation per Language)**: For any `Work`, there can exist at most one `Expression` per language with `is_primary_for_language = TRUE`. Enforced by partial unique index `uq_primary_expression_per_work_lang`.
-4. **AIR-04 (Append-Only Audit Ledger)**: No process, administrator, or application service shall execute `UPDATE`, `DELETE`, or `TRUNCATE` against `audit_ledger`. Enforced by PostgreSQL role privileges.
-5. **AIR-05 (Cryptographic Audit Chaining)**: Every record in `audit_ledger` must contain the SHA-256 hash of its predecessor, creating an unbroken tamper-evident blockchain-style hash chain.
-6. **AIR-06 (Decoupled Reader Identity)**: Consumer readers who purchase books or subscribe to newsletters shall not be inserted into `persons`. `users.person_id` must remain `NULL` for reader accounts.
+4. **AIR-04 (Append-Only Audit Ledger)**: No process, administrator, or application service shall execute `UPDATE`, `DELETE`, or `TRUNCATE` against `audit_ledger`; records are append-only. New records are inserted exclusively through the `VOLATILE` `SECURITY DEFINER` append function. Enforcement is layered: the runtime `app` role holds `SELECT` only and no direct write privileges; the function-owner role holds only the minimum privileges the function requires; the `migrator` role is separate from runtime operation. PostgreSQL table owners and superusers retain the technical capability to bypass these privileges; such a bypass violates this invariant rather than constituting a permitted administrative exception, and is detectable by the hash-chain verification job, whose detection guarantee depends on anchoring the expected head hash outside the audited database.
+5. **AIR-05 (Cryptographic Audit Chaining)**: Every record in `audit_ledger` must contain the SHA-256 hash of its predecessor, computed atomically inside PostgreSQL via the `VOLATILE` `SECURITY DEFINER` append function using a single captured `clock_timestamp()` value and executed under `READ COMMITTED` isolation, creating an unbroken tamper-evident hash chain.
+6. **AIR-06 (Decoupled Reader Identity)**: Consumer readers who purchase books or subscribe to newsletters shall not be inserted into `persons`. `users.person_id` must remain `NULL` for reader accounts, enforced on `users` by `chk_users_reader_no_person` (`CHECK (user_type <> 'READER' OR person_id IS NULL)`), which permits `(READER, NULL)`, `(STAFF, NULL)`, and `(STAFF, non-NULL)` while rejecting `(READER, non-NULL)`. This constraint enforces the reader-account side of the rule without requiring every `STAFF` account to have a `Person` record and does not itself prevent standalone consumer-reader records from existing in `persons`.
 7. **AIR-07 (Financial Record Immutability)**: Hard deletion is strictly prohibited on `orders`, `order_items`, `payments`, and `entitlements`. Enforced by `ON DELETE RESTRICT` on all foreign keys.
 8. **AIR-08 (Zero Public UGC)**: The platform shall not allow unvetted public user comments, forum discussions, or unauthenticated blog submissions.
 9. **AIR-09 (Zero Secret Logging)**: Plaintext passwords, Argon2id password hashes, session tokens, TOTP secrets, and credit card credentials shall never appear in `audit_ledger.payload_snapshot` or application log files.

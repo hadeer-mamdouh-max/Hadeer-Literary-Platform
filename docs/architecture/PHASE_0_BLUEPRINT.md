@@ -1,6 +1,8 @@
 # PHASE 0 — MASTER ARCHITECTURAL SPECIFICATION
 ## Hadeer Mamdouh — Contemporary Literary Platform & Sovereign Atelier (المنصة الأدبية)
 
+> **Authority & Historical Roadmap Notice**: [`docs/architecture/CONSOLIDATED_ARCHITECTURE_BASELINE.md`](CONSOLIDATED_ARCHITECTURE_BASELINE.md) is the authoritative reference for current architecture and phase execution, supplemented by [`docs/architecture/ARCHITECTURE_CLARIFICATIONS.md`](ARCHITECTURE_CLARIFICATIONS.md). The Baseline explicitly supersedes or modifies only Blueprint **ADR-02**, **ADR-03**, **Section 3**, and **Section 4**; all other Blueprint ADRs and provisions retain their status unless explicitly superseded or modified by the Baseline or an approved clarification. For current phase assignment and implementation planning, **Section 19**'s phase numbering and roadmap in this document are **historical**—current work follows Baseline **Phases 3–15**, and future implementation tasks must identify their target phase using the Baseline's exact phase number and exact phase title.
+
 > **Document Status**: Consolidated Specification — Submitted for Product Owner Final Review  
 > **Phase Status**: Phase 0 In Progress (OPEN / AWAITING APPROVAL)  
 > **Implementation Authorization**: Phase 1 STRICTLY NOT AUTHORIZED  
