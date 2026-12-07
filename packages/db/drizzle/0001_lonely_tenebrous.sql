@@ -1,0 +1,1 @@
+ALTER TABLE "users" ADD CONSTRAINT "chk_users_reader_no_person" CHECK (user_type <> 'READER' OR person_id IS NULL);

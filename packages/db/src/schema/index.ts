@@ -1,7 +1,30 @@
 /**
  * @file packages/db/src/schema/index.ts
- * Database schema definitions for Hadeer Mamdouh Literary Platform.
- * Schemas will be populated during Phase 3 Stage 2 (Identity, Governance & Operational Schema).
+ * Database schema barrel and registry for Hadeer Mamdouh Literary Platform.
+ * Phase 3 Stage 2: Authorized Foundation, Identity, Governance & Job Queue tables.
  */
 
-export const schema = {};
+import {
+  organizationMemberships,
+  personLanguages,
+  persons,
+  platformOwner,
+  roles,
+  userRoles,
+  users,
+} from './identity.js';
+import { jobQueue } from './operations.js';
+
+export * from './identity.js';
+export * from './operations.js';
+
+export const schema = {
+  users,
+  platformOwner,
+  roles,
+  userRoles,
+  persons,
+  personLanguages,
+  organizationMemberships,
+  jobQueue,
+};
