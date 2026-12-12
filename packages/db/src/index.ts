@@ -4,4 +4,5 @@
  */
 
 export * from './client.js';
+export * from './audit.js';
 export * from './schema/index.js';

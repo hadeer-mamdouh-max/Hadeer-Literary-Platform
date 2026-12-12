@@ -10,7 +10,9 @@ const __dirname = path.dirname(__filename);
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 dotenv.config();
 
-const databaseUrl = process.env.DATABASE_URL?.trim();
+// D-01: Schema/migration commands must connect as `migrator` via MIGRATION_DATABASE_URL,
+// strictly separated from the runtime `app` connection (DATABASE_URL).
+const migrationDatabaseUrl = process.env.MIGRATION_DATABASE_URL?.trim();
 
 // Subcommands that require a live PostgreSQL database connection
 const connectionRequiredCommands = ['migrate', 'studio', 'push', 'pull', 'up'];
@@ -20,10 +22,10 @@ const isConnectionRequired = process.argv.some((arg) =>
   connectionRequiredCommands.includes(arg.toLowerCase())
 );
 
-if (isConnectionRequired && !databaseUrl) {
+if (isConnectionRequired && !migrationDatabaseUrl) {
   throw new Error(
-    'DATABASE_URL environment variable is required for database connection operations (e.g., db:migrate, db:studio). ' +
-      'Please define DATABASE_URL in your root .env file or shell environment.'
+    'MIGRATION_DATABASE_URL environment variable is required for Drizzle migration and database operations (e.g., db:migrate, db:studio). ' +
+      'Please define MIGRATION_DATABASE_URL using the migrator role in your root .env file or shell environment; never substitute runtime DATABASE_URL.'
   );
 }
 
@@ -31,7 +33,7 @@ export default defineConfig({
   schema: './src/schema/index.ts',
   out: './drizzle',
   dialect: 'postgresql',
-  ...(databaseUrl ? { dbCredentials: { url: databaseUrl } } : {}),
+  ...(migrationDatabaseUrl ? { dbCredentials: { url: migrationDatabaseUrl } } : {}),
   verbose: true,
   strict: true,
 });

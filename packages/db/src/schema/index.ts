@@ -1,7 +1,7 @@
 /**
  * @file packages/db/src/schema/index.ts
  * Database schema barrel and registry for Hadeer Mamdouh Literary Platform.
- * Phase 3 Stage 2: Authorized Foundation, Identity, Governance & Job Queue tables.
+ * Phase 3 Batch 1: Identity, Governance, Job Queue & Audit Ledger tables.
  */
 
 import {
@@ -13,7 +13,7 @@ import {
   userRoles,
   users,
 } from './identity.js';
-import { jobQueue } from './operations.js';
+import { auditLedger, jobQueue } from './operations.js';
 
 export * from './identity.js';
 export * from './operations.js';
@@ -26,5 +26,6 @@ export const schema = {
   persons,
   personLanguages,
   organizationMemberships,
+  auditLedger,
   jobQueue,
 };
