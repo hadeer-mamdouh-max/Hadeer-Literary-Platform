@@ -281,7 +281,7 @@ CREATE INDEX idx_audit_ledger_entity ON audit_ledger(entity_type, entity_id);
 CREATE INDEX idx_audit_ledger_actor ON audit_ledger(actor_user_id, occurred_at);
 ```
 
-Status: implemented in migrations 0003_audit_ledger.sql and 0004_fix_audit_append_privileges.sql (commit a83d87a). The two hash-format CHECK constraints above are part of the implemented table. N-01 actor RESTRICT, D-01 role separation and D-03 in-database hashing are implemented for this table; the periodic verification scheduler in Clarifications 5.3 remains open.
+Status: implemented in migrations 0003_audit_ledger.sql and 0004_fix_audit_append_privileges.sql (commit a83d87a). The two hash-format CHECK constraints above are part of the implemented table. N-01 referential integrity (ON DELETE RESTRICT) and D-03 in-database hashing are implemented for this table, and D-01 role separation is implemented; the wider N-01 runtime grants on the eight non-audit Batch 1 tables are not implemented, and the periodic verification scheduler in Clarifications 5.3 remains open.
 
 - **Actor Referential Integrity (`N-01`)**: `actor_user_id` uses `ON DELETE RESTRICT` (never `ON DELETE SET NULL`) to preserve audit history and prevent deletion of any referenced actor account. Allowing `SET NULL` would mutate historical audit rows and invalidate their SHA-256 hash chain.
 - **Database-Managed `occurred_at` (`D-03`)**: `occurred_at` is `TIMESTAMPTZ NOT NULL` with **no column-level default** (no `DEFAULT CURRENT_TIMESTAMP`). The approved `VOLATILE` `SECURITY DEFINER` append function captures `clock_timestamp()` exactly once per audit event and uses that same captured value for both SHA-256 hash serialization and row insertion, preventing a column default from substituting `transaction_timestamp()` or diverging from the hashed timestamp.
@@ -1105,7 +1105,7 @@ To prevent the anti-pattern of creating 25 unpopulated, unmaintained tables in t
 1. **Migration Batch 1 — Phase 3 (Foundation, Identity & Operational Infrastructure)**:
    - Tables: `users`, `platform_owner`, `roles`, `user_roles`, `persons`, `person_languages`, `organization_memberships`, `audit_ledger`, `job_queue`.
    - Seed: Default roles (`ADMIN`, `EDITOR`, `DATA_ANALYST`, `PROOFREADER`, `CONTRIBUTING_AUTHOR`, `READER`) and the initial `platform_owner` record.
-   - Batch 1 status: the six default roles are seeded idempotently (0002_seed_default_roles.sql), the audit ledger, its append and verify functions and the three-role separation are implemented (0003, 0004), and the PostgreSQL 16 integration suite passes 5/5. The initial platform_owner bootstrap is NOT implemented and stays blocked on the D-02 decision.
+   - Status (commit `a83d87a`): the six default roles are seeded idempotently by `0002_seed_default_roles.sql`; `audit_ledger`, `audit_append`, `audit_build_preimage` and `audit_verify_chain` and the three-role separation are implemented by `0003` and `0004`; the PostgreSQL 16 integration suite passes 5/5 against a disposable local instance. Not implemented: the initial `platform_owner` record (blocked on D-02), and runtime table grants for `app` on the eight non-audit Batch 1 tables.
 2. **Migration Batch 2 — Phase 5 (The Unified Literary Core)**:
    - Tables: `works`, `expressions`, `expression_revisions`, `editions`, `contributions`, `rights_agreements`, `editorial_assignments`.
    - Enforces three-level attribution, multi-scope rights, and single-primary-translation partial unique index.
