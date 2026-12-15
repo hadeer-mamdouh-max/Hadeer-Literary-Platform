@@ -271,7 +271,7 @@ Every field type defined in Baseline §4.1 (`CONSOLIDATED_ARCHITECTURE_BASELINE.
 
 1. Advisory lock key: decided and implemented. The key is the first 8 bytes of SHA-256('audit_ledger') (448cbc423041b264) read as a big-endian signed 64-bit integer, giving 4939529883782066788. audit_append takes pg_advisory_xact_lock on that key inside the transaction.
 2. Hash format constraints: decided and implemented. previous_hash and current_hash are constrained to ^[0-9a-f]{64}$; the genesis value of 64 zeros passes, uppercase hex and short values are rejected.
-3. **Sensitive Data Exclusion (`AIR-09`)**: Runtime/domain validation rules ensuring secrets (`password_hash`, `totp_secret_encrypted`, tokens) are stripped before passing `payload_snapshot` to the audit function.
+3. **Sensitive Data Exclusion (`AIR-09`)**: Runtime/domain validation rules ensuring secrets (`password_hash`, `totp_secret_encrypted`, tokens) are stripped before passing `payload_snapshot` to the audit function. **Status: Deferred to Phase 4** — not implemented or tested in Phase 3 (callers must currently pass pre-sanitized payloads).
 
 ---
 
@@ -306,6 +306,7 @@ Future `audit_ledger` implementation must include at least one deterministic aud
 
 ### 5.3 Implementation Details Still Requiring Specification
 
+- **Status — Periodic Audit Verification Scheduler & External Head-Hash Anchoring (`AIR-04`)**: **Deferred to Phase 4** — not implemented, scheduled, or runtime-tested in Phase 3 (`public.audit_verify_chain()` and `verifyAuditLedgerInternal` provide manual internal chain verification only).
 - **Execution Cadence & Trigger**: Whether verification runs via an internal scheduler / `job_queue` recurring task or an external cron/systemd timer, and exact verification frequency (e.g., hourly, daily).
 - **Scale & Incremental Checkpointing Strategy**: At large ledger volumes, whether a full scan from genesis runs daily while an incremental check runs more frequently against a signed checkpoint (without relaxing periodic full-chain verification).
 - **Alert Sink & Runbook**: Target notification channel (operational alert webhook, admin dashboard status, incident escalation) and lock-down response procedure if verification detects a mismatch.

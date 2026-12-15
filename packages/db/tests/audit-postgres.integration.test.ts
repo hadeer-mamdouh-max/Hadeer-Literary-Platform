@@ -547,5 +547,188 @@ describe.skipIf(!ADMIN_URL)(
       expect(tamperedVerify.isValid).toBe(false);
       expect(tamperedVerify.brokenSequence).toBe(first.sequenceNumber);
     });
+
+    it('enforces N-01 / D-01 effective table privilege matrix for app across all eight non-audit Batch 1 tables', async () => {
+      const regularTables = [
+        'users',
+        'roles',
+        'user_roles',
+        'persons',
+        'person_languages',
+        'organization_memberships',
+        'job_queue',
+      ] as const;
+
+      const allTargetTables = [...regularTables, 'platform_owner'] as const;
+      const allTablePrivileges = [
+        'SELECT',
+        'INSERT',
+        'UPDATE',
+        'DELETE',
+        'TRUNCATE',
+        'REFERENCES',
+        'TRIGGER',
+      ] as const;
+
+      const effectiveRes = await appPool.query<{
+        table_name: string;
+        app_select: boolean;
+        app_insert: boolean;
+        app_update: boolean;
+        app_delete: boolean;
+        app_truncate: boolean;
+        app_references: boolean;
+        app_trigger: boolean;
+      }>(
+        `
+        SELECT
+          t.table_name,
+          has_table_privilege('app', format('public.%I', t.table_name), 'SELECT') AS app_select,
+          has_table_privilege('app', format('public.%I', t.table_name), 'INSERT') AS app_insert,
+          has_table_privilege('app', format('public.%I', t.table_name), 'UPDATE') AS app_update,
+          has_table_privilege('app', format('public.%I', t.table_name), 'DELETE') AS app_delete,
+          has_table_privilege('app', format('public.%I', t.table_name), 'TRUNCATE') AS app_truncate,
+          has_table_privilege('app', format('public.%I', t.table_name), 'REFERENCES') AS app_references,
+          has_table_privilege('app', format('public.%I', t.table_name), 'TRIGGER') AS app_trigger
+        FROM unnest($1::text[]) AS t(table_name)
+        `,
+        [allTargetTables]
+      );
+
+      expect(effectiveRes.rows).toHaveLength(allTargetTables.length);
+
+      for (const row of effectiveRes.rows) {
+        const isPlatformOwner = row.table_name === 'platform_owner';
+        expect(row).toEqual({
+          table_name: row.table_name,
+          app_select: true,
+          app_insert: !isPlatformOwner,
+          app_update: !isPlatformOwner,
+          app_delete: false,
+          app_truncate: false,
+          app_references: false,
+          app_trigger: false,
+        });
+      }
+
+      // Supplement effective-privilege checks with explicit pg_class.relacl / aclexplode inspection.
+      // A NULL relacl means zero direct ACL entries exist for the relation (zero PUBLIC grants).
+      const catalogAclRes = await appPool.query<{
+        table_name: string;
+        relacl_is_null: boolean;
+        app_direct_privs: string[];
+        public_direct_privs: string[];
+      }>(
+        `
+        SELECT
+          c.relname AS table_name,
+          (c.relacl IS NULL) AS relacl_is_null,
+          CASE
+            WHEN c.relacl IS NULL THEN ARRAY[]::text[]
+            ELSE COALESCE(
+              (
+                SELECT array_agg(a.privilege_type ORDER BY a.privilege_type)
+                FROM pg_catalog.aclexplode(c.relacl) AS a
+                JOIN pg_catalog.pg_roles r ON r.oid = a.grantee
+                WHERE r.rolname = 'app'
+              ),
+              ARRAY[]::text[]
+            )
+          END AS app_direct_privs,
+          CASE
+            WHEN c.relacl IS NULL THEN ARRAY[]::text[]
+            ELSE COALESCE(
+              (
+                SELECT array_agg(a.privilege_type ORDER BY a.privilege_type)
+                FROM pg_catalog.aclexplode(c.relacl) AS a
+                WHERE a.grantee = 0
+              ),
+              ARRAY[]::text[]
+            )
+          END AS public_direct_privs
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'public'
+          AND c.relname = ANY($1::text[])
+        ORDER BY c.relname ASC
+        `,
+        [allTargetTables]
+      );
+
+      expect(catalogAclRes.rows).toHaveLength(allTargetTables.length);
+      expect(catalogAclRes.rows.map((r) => r.table_name)).toEqual([...allTargetTables].sort());
+      for (const row of catalogAclRes.rows) {
+        expect(row.public_direct_privs).toEqual([]);
+        for (const priv of allTablePrivileges) {
+          expect(row.public_direct_privs).not.toContain(priv);
+        }
+
+        if (row.table_name === 'platform_owner') {
+          expect(row.app_direct_privs).toEqual(['SELECT']);
+        } else {
+          expect(row.app_direct_privs).toEqual(['INSERT', 'SELECT', 'UPDATE']);
+        }
+      }
+
+      const inheritedPrivilegeRoles = await appPool.query<{
+        role_name: string;
+        table_name: string;
+      }>(
+        `
+        WITH RECURSIVE role_tree AS (
+          SELECT r.oid AS roleid
+          FROM pg_catalog.pg_roles r
+          WHERE r.rolname = 'app'
+          UNION
+          SELECT m.roleid
+          FROM pg_catalog.pg_auth_members m
+          JOIN role_tree rt ON rt.roleid = m.member
+        )
+        SELECT r.rolname AS role_name, t.table_name
+        FROM role_tree rt
+        JOIN pg_catalog.pg_roles r ON r.oid = rt.roleid
+        CROSS JOIN unnest($1::text[]) AS t(table_name)
+        WHERE r.rolname <> 'app'
+          AND (
+            r.rolsuper
+            OR has_table_privilege(r.oid, format('public.%I', t.table_name), 'DELETE')
+            OR has_table_privilege(r.oid, format('public.%I', t.table_name), 'TRUNCATE')
+            OR (
+              t.table_name = 'platform_owner'
+              AND (
+                has_table_privilege(r.oid, 'public.platform_owner', 'INSERT')
+                OR has_table_privilege(r.oid, 'public.platform_owner', 'UPDATE')
+              )
+            )
+          )
+        `,
+        [allTargetTables]
+      );
+      expect(inheritedPrivilegeRoles.rows).toHaveLength(0);
+
+      for (const table of regularTables) {
+        await expect(appPool.query(`DELETE FROM public.${table}`)).rejects.toMatchObject({
+          code: '42501',
+        });
+        await expect(appPool.query(`TRUNCATE TABLE public.${table}`)).rejects.toMatchObject({
+          code: '42501',
+        });
+      }
+
+      await expect(
+        appPool.query(
+          'INSERT INTO public.platform_owner (id, user_id) VALUES (TRUE, gen_random_uuid())'
+        )
+      ).rejects.toMatchObject({ code: '42501' });
+      await expect(
+        appPool.query('UPDATE public.platform_owner SET assigned_at = now()')
+      ).rejects.toMatchObject({ code: '42501' });
+      await expect(appPool.query('DELETE FROM public.platform_owner')).rejects.toMatchObject({
+        code: '42501',
+      });
+      await expect(appPool.query('TRUNCATE TABLE public.platform_owner')).rejects.toMatchObject({
+        code: '42501',
+      });
+    });
   }
 );

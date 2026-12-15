@@ -30,3 +30,5 @@ export interface ApiErrorResponse {
   code: string;
   timestamp: string;
 }
+
+export * from './auth.js';
