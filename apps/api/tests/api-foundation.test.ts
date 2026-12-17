@@ -1,0 +1,154 @@
+import { after, describe, it, mock } from 'node:test';
+import assert from 'node:assert/strict';
+import express, { type Request, type Response } from 'express';
+import type { AddressInfo } from 'node:net';
+import { z } from 'zod';
+import { app } from '../src/app.js';
+import { AppError } from '../src/errors/app-error.js';
+import { errorHandler } from '../src/middleware/error-handler.js';
+import { requestContextMiddleware, type RequestContext } from '../src/middleware/request-context.js';
+import { validateRequest } from '../src/validation/validate.js';
+
+async function withServer(
+  expressApp: express.Express,
+  fn: (baseUrl: string) => Promise<void>
+): Promise<void> {
+  const server = await new Promise<ReturnType<express.Express['listen']>>((resolve) => {
+    const started = expressApp.listen(0, '127.0.0.1', () => resolve(started));
+  });
+
+  try {
+    const address = server.address() as AddressInfo;
+    await fn(`http://127.0.0.1:${address.port}`);
+  } finally {
+    await new Promise<void>((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
+    });
+  }
+}
+
+describe('API Foundation & Migrated Health Endpoint', () => {
+  after(() => {
+    mock.restoreAll();
+  });
+
+  it('preserves GET /api/v1/health status 200 and { status: "ok" } payload', async () => {
+    await withServer(app, async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/api/v1/health`);
+      assert.equal(res.status, 200);
+      assert.match(res.headers.get('content-type') ?? '', /application\/json/);
+      const body = await res.json();
+      assert.deepEqual(body, { status: 'ok' });
+    });
+  });
+
+  it('attaches isolated per-request RequestContext with principal null and empty capabilities', async () => {
+    const seenContexts: RequestContext[] = [];
+    const testApp = express();
+    testApp.use(requestContextMiddleware);
+    testApp.get('/ctx', (req: Request, res: Response) => {
+      seenContexts.push(req.context);
+      res.status(200).json(req.context);
+    });
+    testApp.use(errorHandler);
+
+    await withServer(testApp, async (baseUrl) => {
+      const first = await fetch(`${baseUrl}/ctx`);
+      const second = await fetch(`${baseUrl}/ctx`);
+      assert.deepEqual(await first.json(), { principal: null, capabilities: [] });
+      assert.deepEqual(await second.json(), { principal: null, capabilities: [] });
+    });
+
+    assert.equal(seenContexts.length, 2);
+    assert.notEqual(seenContexts[0], seenContexts[1]);
+    assert.notEqual(seenContexts[0]?.capabilities, seenContexts[1]?.capabilities);
+  });
+
+  it('validates body, params, and query via Zod safeParse and maps failures/errors centrally', async () => {
+    const testApp = express();
+    testApp.use(express.json());
+    testApp.use(requestContextMiddleware);
+
+    testApp.post(
+      '/items/:id',
+      validateRequest({
+        params: z.object({ id: z.string().uuid() }),
+        query: z.object({ include: z.enum(['meta']).optional() }),
+        body: z.object({ title: z.string().min(1) }),
+      }),
+      (req: Request, res: Response) => {
+        res.status(200).json({
+          params: req.validated?.params,
+          query: req.validated?.query,
+          body: req.validated?.body,
+        });
+      }
+    );
+
+    testApp.get('/app-error', () => {
+      throw new AppError('FORBIDDEN', 403, 'Access denied.');
+    });
+
+    testApp.get('/unexpected-error', () => {
+      throw new Error('secret connection string leaked');
+    });
+
+    testApp.use(errorHandler);
+
+    const consoleMock = mock.method(console, 'error', () => {});
+
+    await withServer(testApp, async (baseUrl) => {
+      const validRes = await fetch(
+        `${baseUrl}/items/11111111-1111-4111-8111-111111111111?include=meta`,
+        {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ title: 'Essay' }),
+        }
+      );
+      assert.equal(validRes.status, 200);
+      assert.deepEqual(await validRes.json(), {
+        params: { id: '11111111-1111-4111-8111-111111111111' },
+        query: { include: 'meta' },
+        body: { title: 'Essay' },
+      });
+
+      const invalidRes = await fetch(`${baseUrl}/items/not-a-uuid?include=bad`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: '' }),
+      });
+      assert.equal(invalidRes.status, 400);
+      const invalidJson = (await invalidRes.json()) as {
+        error: { code: string; message: string; details?: { issues: Array<{ target: string }> } };
+      };
+      assert.equal(invalidJson.error.code, 'VALIDATION_ERROR');
+      assert.equal(invalidJson.error.message, 'Request validation failed.');
+      assert.deepEqual(
+        invalidJson.error.details?.issues.map((i) => i.target),
+        ['params', 'query', 'body']
+      );
+
+      const appErrRes = await fetch(`${baseUrl}/app-error`);
+      assert.equal(appErrRes.status, 403);
+      assert.deepEqual(await appErrRes.json(), {
+        error: { code: 'FORBIDDEN', message: 'Access denied.' },
+      });
+
+      const unexpectedRes = await fetch(`${baseUrl}/unexpected-error`);
+      assert.equal(unexpectedRes.status, 500);
+      const unexpectedJson = (await unexpectedRes.json()) as {
+        error: { code: string; message: string };
+      };
+      assert.deepEqual(unexpectedJson, {
+        error: {
+          code: 'INTERNAL_SERVER_ERROR',
+          message: 'An unexpected error occurred.',
+        },
+      });
+      assert.equal(JSON.stringify(unexpectedJson).includes('secret'), false);
+    });
+
+    assert.equal(consoleMock.mock.callCount(), 1);
+  });
+});

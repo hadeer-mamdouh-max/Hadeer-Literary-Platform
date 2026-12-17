@@ -1,8 +1,10 @@
-import express, { type Express, type Request, type Response } from 'express';
+import express, { type Express } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import dotenv from 'dotenv';
-import type { HealthResponse } from '@hadeer/types';
+import { requestContextMiddleware } from './middleware/request-context.js';
+import { healthRouter } from './routes/health.route.js';
+import { errorHandler } from './middleware/error-handler.js';
 
 // Load environment variables
 dotenv.config();
@@ -24,12 +26,13 @@ app.use(
 // Standard JSON parser
 app.use(express.json());
 
-// Health check endpoint conforming to shared HealthResponse type
-app.get('/api/v1/health', (_req: Request, res: Response<HealthResponse>) => {
-  const response: HealthResponse = {
-    status: 'ok',
-  };
-  res.status(200).json(response);
-});
+// Explicit per-request context initialization
+app.use(requestContextMiddleware);
+
+// Application routes
+app.use(healthRouter);
+
+// Centralized Express error-handling middleware (registered last)
+app.use(errorHandler);
 
 export { app };

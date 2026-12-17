@@ -125,6 +125,47 @@ erDiagram
 
 ---
 
+## API Layering & Request Flow
+
+In accordance with **ADR-01 (`apps/api`)** and **ADR-11 (`audit_ledger`)**, the Express backend follows a strict four-stage runtime request flow without a separate controller layer:
+
+**Route → Validation → Service → Repository → Database**
+
+1. **Layer Responsibilities (`apps/api/src/`)**:
+   - **Routes (`routes/`)**: Thin HTTP entry points responsible solely for endpoint registration, invoking boundary validation, reading per-request `RequestContext`, calling services, and sending HTTP responses. Routes contain zero business logic, zero SQL, and no `try/catch` response formatting.
+   - **Validation (`validation/`)**: Boundary validation of request `body`, `params`, and/or `query` using Zod (`safeParse`). Validation failures throw a typed `AppError` (HTTP `400`).
+   - **Services (`services/`)**: Domain business rules, workflow orchestration, transaction ownership, and same-transaction audit recording. Services contain no raw application SQL.
+   - **Repositories (`repositories/`)**: Application SQL and relational data access only. Repositories accept an explicit `TxClient` (or read executor for future non-mutating queries) and never acquire pool connections or open/commit/roll back transactions.
+   - **Errors & Middleware (`errors/`, `middleware/`)**: Typed `AppError`, per-request `RequestContext` attachment, and one centralized Express error-handling middleware.
+
+2. **Service-Owned Transactions & Shared `TxClient` (`apps/api/src/transaction.ts`)**:
+   - Services own transaction boundaries via `withTransaction<T>(fn: (tx: TxClient) => Promise<T>): Promise<T>`, reusing the existing singleton pool exported by `@hadeer/db` (`getPool()`) with zero duplicate pools or database configuration changes.
+   - `TxClient` is derived directly from `getPool().connect()` (`pg.PoolClient`). `withTransaction` checks out one connection, runs `BEGIN`, passes the exact same `TxClient` handle to every repository call and audit append inside `fn`, commits on resolve, rolls back on reject (preserving the original error if rollback throws), and always releases the connection in `finally`.
+   - **Future Reusability Rule**: `withTransaction` and `TxClient` remain scoped to `apps/api/src/` for now and will be relocated to `packages/db` only if another workspace package or application later requires shared transaction orchestration.
+
+3. **Explicit Per-Request `RequestContext`**:
+   - Per-request middleware attaches a fresh `RequestContext` instance to each incoming Express request (`req.context`), prohibiting global or module-level mutable request state.
+   - Aligned with `packages/types/src/auth.ts`, `capabilities` is typed as `readonly Capability[]` (defaulting to `[]`) and `principal` remains strictly `null` until authentication is introduced in Phase 4.
+
+4. **Same-Transaction Audit Integration (Phase 4 Call Pattern)**:
+   - Every mutating service operation must invoke `appendAuditEvent(executor: QueryExecutor, input: AuditAppendInput): Promise<AuditLedger>` (`packages/db/src/audit.ts`) inside the same transaction as the data mutation, passing the shared `TxClient` (which structurally satisfies `QueryExecutor` under `pg.PoolClient`).
+   - Mutating data without an atomic `public.audit_append(...)` record in the same `READ COMMITTED` transaction is a defect; parallel audit writers or application-side hash computation are prohibited.
+   - Standard Phase 4 mutating service pattern:
+
+```typescript
+return withTransaction(async (tx) => {
+  const result = await targetRepository.mutate(tx, input);
+  await appendAuditEvent(tx, { ...auditInput });
+  return result;
+});
+```
+
+5. **Typed `AppError` & Centralized Error Middleware**:
+   - Services and validation helpers throw `AppError` (`code`, `statusCode`, safe public `message`, optional safe `details`, with `Object.setPrototypeOf(this, new.target.prototype)`).
+   - A single Express error-handling middleware registered last (after all routes and middleware) maps `AppError` instances to `{ error: { code, message, ...(details !== undefined ? { details } : {}) } }` with `err.statusCode`, and logs unexpected errors internally while returning a generic HTTP `500` JSON payload with no stack traces, SQL errors, or secrets exposed.
+
+---
+
 ## 4. Comprehensive Data Architecture Specification
 
 All schemas use PostgreSQL 16+ DDL with strict types, referential constraints, check constraints, and partial indexes.
