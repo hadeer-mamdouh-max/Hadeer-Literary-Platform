@@ -122,7 +122,7 @@ describe('withTransaction & TxClient', () => {
     assert.deepEqual(fake.getReleaseCalls(), [rollbackError]);
   });
 
-  it('Case D1: rolls back when COMMIT fails, propagates commit error, and releases cleanly once', async () => {
+  it('Case D1: rolls back when COMMIT fails, propagates commit error, and discards client with commit error', async () => {
     const commitError = new Error('serialization failure on commit');
     const fake = createFakeClient({ failOnSql: { COMMIT: commitError } });
     mock.method(pool, 'connect', async () => fake.client);
@@ -140,7 +140,7 @@ describe('withTransaction & TxClient', () => {
       ['BEGIN', 'UPDATE public.users SET failed_login_attempts = 1', 'COMMIT', 'ROLLBACK']
     );
     assert.equal(fake.getReleaseCount(), 1);
-    assert.deepEqual(fake.getReleaseCalls(), [undefined]);
+    assert.deepEqual(fake.getReleaseCalls(), [commitError]);
   });
 
   it('Case D2: preserves original COMMIT error and passes rollback error to release(err) when subsequent ROLLBACK fails', async () => {

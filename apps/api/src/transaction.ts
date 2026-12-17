@@ -21,7 +21,13 @@ export async function withTransaction<T>(fn: (tx: TxClient) => Promise<T>): Prom
     await client.query('BEGIN');
     begun = true;
     const result = await fn(client);
-    await client.query('COMMIT');
+    try {
+      await client.query('COMMIT');
+    } catch (commitError) {
+      releaseError =
+        commitError instanceof Error ? commitError : new Error(String(commitError));
+      throw commitError;
+    }
     return result;
   } catch (error) {
     if (begun) {

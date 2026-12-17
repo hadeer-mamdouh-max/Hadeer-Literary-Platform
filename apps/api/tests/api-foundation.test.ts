@@ -70,6 +70,28 @@ describe('API Foundation & Migrated Health Endpoint', () => {
     });
   });
 
+  it('returns HTTP 413 with PAYLOAD_TOO_LARGE when request body exceeds configured body-parser limit', async () => {
+    await withServer(app, async (baseUrl) => {
+      const oversizedPayload = JSON.stringify({ data: 'a'.repeat(150 * 1024) });
+      const res = await fetch(`${baseUrl}/api/v1/health`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: oversizedPayload,
+      });
+
+      assert.equal(res.status, 413);
+      assert.match(res.headers.get('content-type') ?? '', /application\/json/);
+      const body = (await res.json()) as ApiErrorResponse;
+      const expected: ApiErrorResponse = {
+        error: {
+          code: 'PAYLOAD_TOO_LARGE',
+          message: 'Request body is too large.',
+        },
+      };
+      assert.deepEqual(body, expected);
+    });
+  });
+
   it('attaches isolated per-request RequestContext with principal null and empty capabilities', async () => {
     const seenContexts: RequestContext[] = [];
     const testApp = express();
