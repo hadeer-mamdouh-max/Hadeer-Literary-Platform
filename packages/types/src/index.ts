@@ -22,13 +22,19 @@ export interface PlatformMetadata {
 }
 
 /**
+ * Standardized API error payload.
+ */
+export interface ApiErrorDetail {
+  code: string;
+  message: string;
+  details?: unknown;
+}
+
+/**
  * Common API error envelope.
  */
 export interface ApiErrorResponse {
-  statusCode: number;
-  message: string;
-  code: string;
-  timestamp: string;
+  error: ApiErrorDetail;
 }
 
 export * from './auth.js';

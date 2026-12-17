@@ -15,6 +15,7 @@ export type TxClient = Awaited<ReturnType<typeof acquireConnection>>;
 export async function withTransaction<T>(fn: (tx: TxClient) => Promise<T>): Promise<T> {
   const client = await acquireConnection();
   let begun = false;
+  let releaseError: Error | undefined;
 
   try {
     await client.query('BEGIN');
@@ -26,12 +27,17 @@ export async function withTransaction<T>(fn: (tx: TxClient) => Promise<T>): Prom
     if (begun) {
       try {
         await client.query('ROLLBACK');
-      } catch {
-        // Preserve the original operation or commit failure if ROLLBACK itself fails.
+      } catch (rollbackError) {
+        releaseError =
+          rollbackError instanceof Error ? rollbackError : new Error(String(rollbackError));
       }
     }
     throw error;
   } finally {
-    client.release();
+    if (releaseError !== undefined) {
+      client.release(releaseError);
+    } else {
+      client.release();
+    }
   }
 }

@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import { appendAuditEvent, closeDb, getPool, type QueryExecutor } from '@hadeer/db';
 import { withTransaction, type TxClient } from '../src/transaction.js';
 
-// Compile-time verification: TxClient derived from @hadeer/db getPool().connect()
-// satisfies QueryExecutor required by appendAuditEvent.
-type AssertTxSatisfiesQueryExecutor<T extends QueryExecutor> = T;
-type _TxExecutorCheck = AssertTxSatisfiesQueryExecutor<TxClient>;
+// Mechanical compile-time verification: TxClient satisfies QueryExecutor required by appendAuditEvent.
+function asAuditExecutor(tx: TxClient): QueryExecutor {
+  return tx;
+}
 
 interface RecordedQuery {
   sql: string;
@@ -18,7 +18,7 @@ function createFakeClient(options?: {
   auditRow?: Record<string, unknown>;
 }) {
   const queries: RecordedQuery[] = [];
-  let releaseCount = 0;
+  const releaseCalls: Array<Error | boolean | undefined> = [];
 
   const client = {
     async query(sql: string, values?: unknown[]) {
@@ -35,15 +35,16 @@ function createFakeClient(options?: {
 
       return { rows: [] };
     },
-    release() {
-      releaseCount += 1;
+    release(err?: Error | boolean) {
+      releaseCalls.push(err);
     },
   };
 
   return {
     client: client as unknown as TxClient,
     queries,
-    getReleaseCount: () => releaseCount,
+    getReleaseCount: () => releaseCalls.length,
+    getReleaseCalls: () => releaseCalls,
   };
 }
 
@@ -58,7 +59,7 @@ describe('withTransaction & TxClient', () => {
     await closeDb();
   });
 
-  it('Case A: acquires connection from existing pool, runs BEGIN -> callback(tx) -> COMMIT without ROLLBACK, and releases once', async () => {
+  it('Case A: acquires connection from existing pool, runs BEGIN -> callback(tx) -> COMMIT without ROLLBACK, and releases cleanly once', async () => {
     const fake = createFakeClient();
     const connectMock = mock.method(pool, 'connect', async () => fake.client);
 
@@ -77,9 +78,10 @@ describe('withTransaction & TxClient', () => {
       ['BEGIN', 'SELECT 1', 'COMMIT']
     );
     assert.equal(fake.getReleaseCount(), 1);
+    assert.deepEqual(fake.getReleaseCalls(), [undefined]);
   });
 
-  it('Case B: rolls back on callback rejection, skips COMMIT, propagates original error, and releases once', async () => {
+  it('Case B: rolls back on callback rejection, skips COMMIT, propagates original error, and releases cleanly once', async () => {
     const fake = createFakeClient();
     mock.method(pool, 'connect', async () => fake.client);
     const callbackError = new Error('domain invariant violated');
@@ -96,9 +98,10 @@ describe('withTransaction & TxClient', () => {
       ['BEGIN', 'ROLLBACK']
     );
     assert.equal(fake.getReleaseCount(), 1);
+    assert.deepEqual(fake.getReleaseCalls(), [undefined]);
   });
 
-  it('Case C: preserves original callback error if ROLLBACK also fails and still releases once', async () => {
+  it('Case C: preserves original callback error and passes rollback error to release(err) so corrupted connection is discarded', async () => {
     const rollbackError = new Error('connection lost during rollback');
     const callbackError = new Error('original callback error');
     const fake = createFakeClient({ failOnSql: { ROLLBACK: rollbackError } });
@@ -116,9 +119,10 @@ describe('withTransaction & TxClient', () => {
       ['BEGIN', 'ROLLBACK']
     );
     assert.equal(fake.getReleaseCount(), 1);
+    assert.deepEqual(fake.getReleaseCalls(), [rollbackError]);
   });
 
-  it('Case D1: rolls back when COMMIT fails, propagates commit error, and releases once', async () => {
+  it('Case D1: rolls back when COMMIT fails, propagates commit error, and releases cleanly once', async () => {
     const commitError = new Error('serialization failure on commit');
     const fake = createFakeClient({ failOnSql: { COMMIT: commitError } });
     mock.method(pool, 'connect', async () => fake.client);
@@ -136,9 +140,10 @@ describe('withTransaction & TxClient', () => {
       ['BEGIN', 'UPDATE public.users SET failed_login_attempts = 1', 'COMMIT', 'ROLLBACK']
     );
     assert.equal(fake.getReleaseCount(), 1);
+    assert.deepEqual(fake.getReleaseCalls(), [undefined]);
   });
 
-  it('Case D2: preserves original COMMIT error if subsequent ROLLBACK also fails and releases once', async () => {
+  it('Case D2: preserves original COMMIT error and passes rollback error to release(err) when subsequent ROLLBACK fails', async () => {
     const commitError = new Error('commit failed');
     const rollbackError = new Error('rollback failed after commit');
     const fake = createFakeClient({
@@ -156,6 +161,7 @@ describe('withTransaction & TxClient', () => {
       ['BEGIN', 'COMMIT', 'ROLLBACK']
     );
     assert.equal(fake.getReleaseCount(), 1);
+    assert.deepEqual(fake.getReleaseCalls(), [rollbackError]);
   });
 
   it('Case E: passes identical TxClient to multiple repository operations and appendAuditEvent with only one connection', async () => {
@@ -191,7 +197,7 @@ describe('withTransaction & TxClient', () => {
     const auditEntry = await withTransaction(async (tx) => {
       await repoOne(tx);
       await repoTwo(tx);
-      return appendAuditEvent(tx, {
+      return appendAuditEvent(asAuditExecutor(tx), {
         actorUserId: null,
         actorType: 'SYSTEM_INTERNAL',
         action: 'TEST_MUTATION',
@@ -210,9 +216,10 @@ describe('withTransaction & TxClient', () => {
     assert.equal(fake.queries[3]?.sql.includes('public.audit_append'), true);
     assert.equal(fake.queries[4]?.sql, 'COMMIT');
     assert.equal(fake.getReleaseCount(), 1);
+    assert.deepEqual(fake.getReleaseCalls(), [undefined]);
   });
 
-  it('Case F: connection acquisition failure does not attempt release; BEGIN failure releases without open transaction', async () => {
+  it('Case F: connection acquisition failure does not attempt release; BEGIN failure releases cleanly without open transaction', async () => {
     const connectError = new Error('pool exhausted');
     mock.method(pool, 'connect', async () => {
       throw connectError;
@@ -246,5 +253,6 @@ describe('withTransaction & TxClient', () => {
       ['BEGIN']
     );
     assert.equal(fake.getReleaseCount(), 1);
+    assert.deepEqual(fake.getReleaseCalls(), [undefined]);
   });
 });

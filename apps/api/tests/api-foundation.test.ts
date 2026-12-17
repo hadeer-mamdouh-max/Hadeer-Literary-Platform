@@ -2,6 +2,7 @@ import { after, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import express, { type Request, type Response } from 'express';
 import type { AddressInfo } from 'node:net';
+import type { ApiErrorResponse, HealthResponse } from '@hadeer/types';
 import { z } from 'zod';
 import { app } from '../src/app.js';
 import { AppError } from '../src/errors/app-error.js';
@@ -37,8 +38,35 @@ describe('API Foundation & Migrated Health Endpoint', () => {
       const res = await fetch(`${baseUrl}/api/v1/health`);
       assert.equal(res.status, 200);
       assert.match(res.headers.get('content-type') ?? '', /application\/json/);
-      const body = await res.json();
-      assert.deepEqual(body, { status: 'ok' });
+      const body = (await res.json()) as HealthResponse;
+      const expected: HealthResponse = { status: 'ok' };
+      assert.deepEqual(body, expected);
+    });
+  });
+
+  it('returns HTTP 400 with standardized ApiErrorResponse for malformed JSON without leaking parser details', async () => {
+    await withServer(app, async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/api/v1/health`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{"broken": ',
+      });
+
+      assert.equal(res.status, 400);
+      assert.match(res.headers.get('content-type') ?? '', /application\/json/);
+      const body = (await res.json()) as ApiErrorResponse;
+      const expected: ApiErrorResponse = {
+        error: {
+          code: 'INVALID_JSON',
+          message: 'Malformed JSON request body.',
+        },
+      };
+      assert.deepEqual(body, expected);
+
+      const serialized = JSON.stringify(body);
+      assert.equal(serialized.includes('SyntaxError'), false);
+      assert.equal(serialized.includes('Unexpected'), false);
+      assert.equal(serialized.includes('broken'), false);
     });
   });
 
@@ -64,7 +92,7 @@ describe('API Foundation & Migrated Health Endpoint', () => {
     assert.notEqual(seenContexts[0]?.capabilities, seenContexts[1]?.capabilities);
   });
 
-  it('validates body, params, and query via Zod safeParse and maps failures/errors centrally', async () => {
+  it('validates body, params, and query via Zod safeParse and formats all errors as ApiErrorResponse', async () => {
     const testApp = express();
     testApp.use(express.json());
     testApp.use(requestContextMiddleware);
@@ -119,33 +147,32 @@ describe('API Foundation & Migrated Health Endpoint', () => {
         body: JSON.stringify({ title: '' }),
       });
       assert.equal(invalidRes.status, 400);
-      const invalidJson = (await invalidRes.json()) as {
-        error: { code: string; message: string; details?: { issues: Array<{ target: string }> } };
-      };
+      const invalidJson = (await invalidRes.json()) as ApiErrorResponse;
       assert.equal(invalidJson.error.code, 'VALIDATION_ERROR');
       assert.equal(invalidJson.error.message, 'Request validation failed.');
+      const details = invalidJson.error.details as { issues: Array<{ target: string }> };
       assert.deepEqual(
-        invalidJson.error.details?.issues.map((i) => i.target),
+        details.issues.map((i) => i.target),
         ['params', 'query', 'body']
       );
 
       const appErrRes = await fetch(`${baseUrl}/app-error`);
       assert.equal(appErrRes.status, 403);
-      assert.deepEqual(await appErrRes.json(), {
+      const expectedAppErr: ApiErrorResponse = {
         error: { code: 'FORBIDDEN', message: 'Access denied.' },
-      });
+      };
+      assert.deepEqual((await appErrRes.json()) as ApiErrorResponse, expectedAppErr);
 
       const unexpectedRes = await fetch(`${baseUrl}/unexpected-error`);
       assert.equal(unexpectedRes.status, 500);
-      const unexpectedJson = (await unexpectedRes.json()) as {
-        error: { code: string; message: string };
-      };
-      assert.deepEqual(unexpectedJson, {
+      const unexpectedJson = (await unexpectedRes.json()) as ApiErrorResponse;
+      const expectedUnexpected: ApiErrorResponse = {
         error: {
           code: 'INTERNAL_SERVER_ERROR',
           message: 'An unexpected error occurred.',
         },
-      });
+      };
+      assert.deepEqual(unexpectedJson, expectedUnexpected);
       assert.equal(JSON.stringify(unexpectedJson).includes('secret'), false);
     });
 
