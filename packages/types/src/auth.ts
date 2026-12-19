@@ -38,12 +38,7 @@ export type Capability = (typeof CAPABILITIES)[number];
  * from being stored as a `user_roles` role without an entry in `roles`.
  */
 export type PlatformRole =
-  | 'ADMIN'
-  | 'EDITOR'
-  | 'DATA_ANALYST'
-  | 'PROOFREADER'
-  | 'CONTRIBUTING_AUTHOR'
-  | 'READER';
+  'ADMIN' | 'EDITOR' | 'DATA_ANALYST' | 'PROOFREADER' | 'CONTRIBUTING_AUTHOR' | 'READER';
 
 /*
  * Wildcard expansion:

@@ -7,8 +7,11 @@ import { z } from 'zod';
 import { app } from '../src/app.js';
 import { AppError } from '../src/errors/app-error.js';
 import { errorHandler } from '../src/middleware/error-handler.js';
-import { requestContextMiddleware, type RequestContext } from '../src/middleware/request-context.js';
-import { validateRequest } from '../src/validation/validate.js';
+import {
+  requestContextMiddleware,
+  type RequestContext,
+} from '../src/middleware/request-context.js';
+import { getValidated, validateRequest } from '../src/validation/validate.js';
 
 async function withServer(
   expressApp: express.Express,
@@ -114,26 +117,42 @@ describe('API Foundation & Migrated Health Endpoint', () => {
     assert.notEqual(seenContexts[0]?.capabilities, seenContexts[1]?.capabilities);
   });
 
+  it('returns HTTP 404 with NOT_FOUND ApiErrorResponse for unmatched routes', async () => {
+    await withServer(app, async (baseUrl) => {
+      const res = await fetch(`${baseUrl}/api/v1/does-not-exist`);
+      assert.equal(res.status, 404);
+      assert.match(res.headers.get('content-type') ?? '', /application\/json/);
+      const body = (await res.json()) as ApiErrorResponse;
+      assert.deepEqual(body, {
+        error: {
+          code: 'NOT_FOUND',
+          message: 'Route not found.',
+        },
+      });
+    });
+  });
+
   it('validates body, params, and query via Zod safeParse and formats all errors as ApiErrorResponse', async () => {
     const testApp = express();
     testApp.use(express.json());
     testApp.use(requestContextMiddleware);
 
-    testApp.post(
-      '/items/:id',
-      validateRequest({
-        params: z.object({ id: z.string().uuid() }),
-        query: z.object({ include: z.enum(['meta']).optional() }),
-        body: z.object({ title: z.string().min(1) }),
-      }),
-      (req: Request, res: Response) => {
-        res.status(200).json({
-          params: req.validated?.params,
-          query: req.validated?.query,
-          body: req.validated?.body,
-        });
-      }
-    );
+    const itemSchemas = {
+      params: z.object({ id: z.string().uuid() }),
+      query: z.object({ include: z.enum(['meta']).optional() }),
+      body: z.object({ title: z.string().min(1) }),
+    };
+
+    testApp.post('/items/:id', validateRequest(itemSchemas), (req: Request, res: Response) => {
+      const { params, query, body } = getValidated(req, itemSchemas);
+      const titleLength: number = body.title.length;
+      res.status(200).json({
+        params: { id: params.id },
+        query: query.include !== undefined ? { include: query.include } : {},
+        body: { title: body.title },
+        titleLength,
+      });
+    });
 
     testApp.get('/app-error', () => {
       throw new AppError('FORBIDDEN', 403, 'Access denied.');
@@ -161,6 +180,7 @@ describe('API Foundation & Migrated Health Endpoint', () => {
         params: { id: '11111111-1111-4111-8111-111111111111' },
         query: { include: 'meta' },
         body: { title: 'Essay' },
+        titleLength: 5,
       });
 
       const invalidRes = await fetch(`${baseUrl}/items/not-a-uuid?include=bad`, {

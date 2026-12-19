@@ -4,14 +4,10 @@
  */
 
 import type { NextFunction, Request, RequestHandler, Response } from 'express';
-import type { ZodType } from 'zod';
+import type { ZodIssue, ZodType } from 'zod';
 import { AppError } from '../errors/app-error.js';
 
-export interface ValidationSchemas<
-  TBody = unknown,
-  TParams = unknown,
-  TQuery = unknown,
-> {
+export interface ValidationSchemas<TBody = unknown, TParams = unknown, TQuery = unknown> {
   body?: ZodType<TBody>;
   params?: ZodType<TParams>;
   query?: ZodType<TQuery>;
@@ -23,14 +19,18 @@ export interface ValidatedIssueSummary {
   message: string;
 }
 
-export interface ValidatedRequestData<
-  TBody = unknown,
-  TParams = unknown,
-  TQuery = unknown,
-> {
+export interface ValidatedRequestData<TBody = unknown, TParams = unknown, TQuery = unknown> {
   body?: TBody;
   params?: TParams;
   query?: TQuery;
+}
+
+export interface TypedValidatedRequestData<
+  TSchemas extends ValidationSchemas<unknown, unknown, unknown>,
+> {
+  body: TSchemas['body'] extends ZodType<infer TBody> ? TBody : undefined;
+  params: TSchemas['params'] extends ZodType<infer TParams> ? TParams : undefined;
+  query: TSchemas['query'] extends ZodType<infer TQuery> ? TQuery : undefined;
 }
 
 declare global {
@@ -42,6 +42,28 @@ declare global {
   }
 }
 
+function collectIssues(
+  target: 'params' | 'query' | 'body',
+  zodIssues: readonly ZodIssue[],
+  output: ValidatedIssueSummary[]
+): void {
+  for (const issue of zodIssues) {
+    output.push({
+      target,
+      path: issue.path.map(String).join('.'),
+      message: issue.message,
+    });
+  }
+}
+
+function isParamsRecord(value: unknown): value is Request['params'] {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+
+  return Object.values(value).every((item) => typeof item === 'string');
+}
+
 export function validateRequest<TBody = unknown, TParams = unknown, TQuery = unknown>(
   schemas: ValidationSchemas<TBody, TParams, TQuery>
 ): RequestHandler {
@@ -49,41 +71,34 @@ export function validateRequest<TBody = unknown, TParams = unknown, TQuery = unk
     const issues: ValidatedIssueSummary[] = [];
     const validated: ValidatedRequestData<TBody, TParams, TQuery> = {};
 
-    const targets: Array<{
-      target: 'params' | 'query' | 'body';
-      schema: ZodType | undefined;
-      raw: unknown;
-    }> = [
-      { target: 'params', schema: schemas.params, raw: req.params },
-      { target: 'query', schema: schemas.query, raw: req.query },
-      { target: 'body', schema: schemas.body, raw: req.body },
-    ];
-
-    for (const entry of targets) {
-      if (!entry.schema) {
-        continue;
-      }
-
-      const result = entry.schema.safeParse(entry.raw);
+    if (schemas.params) {
+      const result = schemas.params.safeParse(req.params);
       if (!result.success) {
-        for (const issue of result.error.issues) {
-          issues.push({
-            target: entry.target,
-            path: issue.path.map(String).join('.'),
-            message: issue.message,
-          });
-        }
-        continue;
-      }
-
-      if (entry.target === 'params') {
-        validated.params = result.data as TParams;
-        req.params = result.data as Request['params'];
-      } else if (entry.target === 'query') {
-        // Express 5 defines `req.query` as a getter-only property; expose validated query via `req.validated.query`.
-        validated.query = result.data as TQuery;
+        collectIssues('params', result.error.issues, issues);
       } else {
-        validated.body = result.data as TBody;
+        validated.params = result.data;
+        if (isParamsRecord(result.data)) {
+          req.params = result.data;
+        }
+      }
+    }
+
+    if (schemas.query) {
+      const result = schemas.query.safeParse(req.query);
+      if (!result.success) {
+        collectIssues('query', result.error.issues, issues);
+      } else {
+        // Express 5 defines `req.query` as a getter-only property; expose validated query via `req.validated.query`.
+        validated.query = result.data;
+      }
+    }
+
+    if (schemas.body) {
+      const result = schemas.body.safeParse(req.body);
+      if (!result.success) {
+        collectIssues('body', result.error.issues, issues);
+      } else {
+        validated.body = result.data;
         req.body = result.data;
       }
     }
@@ -96,4 +111,19 @@ export function validateRequest<TBody = unknown, TParams = unknown, TQuery = unk
     req.validated = validated;
     next();
   };
+}
+
+/**
+ * Retrieves validated request data typed against the route's Zod schema bundle.
+ * Runtime validation must already have succeeded via `validateRequest(schemas)`.
+ */
+export function getValidated<TSchemas extends ValidationSchemas<unknown, unknown, unknown>>(
+  req: Request,
+  _schemas: TSchemas
+): TypedValidatedRequestData<TSchemas> {
+  if (!req.validated) {
+    throw new AppError('INTERNAL_SERVER_ERROR', 500, 'Validated request data is not initialized.');
+  }
+
+  return req.validated as TypedValidatedRequestData<TSchemas>;
 }

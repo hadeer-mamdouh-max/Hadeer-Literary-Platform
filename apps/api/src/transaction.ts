@@ -24,8 +24,7 @@ export async function withTransaction<T>(fn: (tx: TxClient) => Promise<T>): Prom
     try {
       await client.query('COMMIT');
     } catch (commitError) {
-      releaseError =
-        commitError instanceof Error ? commitError : new Error(String(commitError));
+      releaseError = commitError instanceof Error ? commitError : new Error(String(commitError));
       throw commitError;
     }
     return result;

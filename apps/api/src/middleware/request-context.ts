@@ -25,11 +25,7 @@ declare global {
   }
 }
 
-export function requestContextMiddleware(
-  req: Request,
-  _res: Response,
-  next: NextFunction
-): void {
+export function requestContextMiddleware(req: Request, _res: Response, next: NextFunction): void {
   req.context = {
     principal: null,
     capabilities: [],

@@ -49,7 +49,10 @@ function createFakeClient(options?: {
 }
 
 describe('withTransaction & TxClient', () => {
-  const pool = getPool('postgresql://app:placeholder@127.0.0.1:5432/hadeer_test');
+  const testDatabaseUrl = 'postgresql://app:placeholder@127.0.0.1:5432/hadeer_test';
+  const originalDatabaseUrl = process.env.DATABASE_URL;
+  process.env.DATABASE_URL = testDatabaseUrl;
+  const pool = getPool(testDatabaseUrl);
 
   afterEach(() => {
     mock.restoreAll();
@@ -57,6 +60,11 @@ describe('withTransaction & TxClient', () => {
 
   after(async () => {
     await closeDb();
+    if (originalDatabaseUrl === undefined) {
+      delete process.env.DATABASE_URL;
+    } else {
+      process.env.DATABASE_URL = originalDatabaseUrl;
+    }
   });
 
   it('Case A: acquires connection from existing pool, runs BEGIN -> callback(tx) -> COMMIT without ROLLBACK, and releases cleanly once', async () => {

@@ -1,13 +1,10 @@
 import express, { type Express } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
-import dotenv from 'dotenv';
 import { requestContextMiddleware } from './middleware/request-context.js';
 import { healthRouter } from './routes/health.route.js';
+import { notFoundHandler } from './middleware/not-found.js';
 import { errorHandler } from './middleware/error-handler.js';
-
-// Load environment variables
-dotenv.config();
 
 const app: Express = express();
 
@@ -31,6 +28,9 @@ app.use(requestContextMiddleware);
 
 // Application routes
 app.use(healthRouter);
+
+// Unmatched route 404 handler (registered after routes, before centralized error handler)
+app.use(notFoundHandler);
 
 // Centralized Express error-handling middleware (registered last)
 app.use(errorHandler);
