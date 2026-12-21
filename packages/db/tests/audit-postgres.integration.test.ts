@@ -14,9 +14,17 @@ import {
   verifyAuditLedgerInternal,
 } from '../src/audit.js';
 import { VECTOR_GENESIS_ARABIC_EMPTY_UA, VECTOR_SECOND_UUID_INET } from './audit-test-vector.js';
+import {
+  DEFAULT_CLUSTER_ROLES as CLUSTER_ROLES,
+  createSingleFlightPgCleanup,
+  dropClusterRoles,
+  dropTestDatabaseIfExists,
+  runWithSetupCleanup,
+} from './pg-cleanup.js';
 
 const ADMIN_URL = process.env.TEST_PG_ADMIN_URL;
 const PACKAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const TEST_DB_PREFIX = 'hadeer_audit_test_';
 const DEFAULT_ROLES = [
   'ADMIN',
   'EDITOR',
@@ -42,76 +50,178 @@ function buildRoleUrl(
 describe.skipIf(!ADMIN_URL)(
   'PostgreSQL 16 Role Separation & Audit Ledger Integration Tests',
   () => {
-    let adminPool: Pool;
-    let migratorPool: Pool;
-    let appPool: Pool;
-    let testDbName: string;
+    let adminPool: Pool | undefined;
+    let migratorPool!: Pool;
+    let appPool!: Pool;
+    let testDbName: string | undefined;
+    let rolesManagedByRun = false;
     let migrationUrl: string;
     let runtimeUrl: string;
     let migratorPassword: string;
     let appPassword: string;
+
+    const cleanup = createSingleFlightPgCleanup({
+      closeAppPool: async () => {
+        await (appPool as Pool | undefined)?.end();
+      },
+      closeMigratorPool: async () => {
+        await (migratorPool as Pool | undefined)?.end();
+      },
+      hasAdminPool: () => adminPool !== undefined,
+      getTestDbName: () => testDbName,
+      clearTestDbName: () => {
+        testDbName = undefined;
+      },
+      areRolesManagedByRun: () => rolesManagedByRun,
+      clearRolesManagedByRun: () => {
+        rolesManagedByRun = false;
+      },
+      dropDatabase: async (dbName) => {
+        if (adminPool) {
+          await dropTestDatabaseIfExists(adminPool, dbName);
+        }
+      },
+      dropRoles: async () => {
+        if (adminPool) {
+          await dropClusterRoles(adminPool, CLUSTER_ROLES);
+        }
+      },
+      closeAdminPool: async () => {
+        await adminPool?.end();
+      },
+      clearAdminPool: () => {
+        adminPool = undefined;
+      },
+    });
 
     beforeAll(async () => {
       if (!ADMIN_URL) {
         throw new Error('TEST_PG_ADMIN_URL is required for PostgreSQL integration tests.');
       }
 
-      testDbName = `hadeer_audit_test_${randomBytes(6).toString('hex')}`;
-      migratorPassword = `mig_${randomBytes(12).toString('hex')}`;
-      appPassword = `app_${randomBytes(12).toString('hex')}`;
+      await runWithSetupCleanup(async () => {
+        adminPool = new Pool({ connectionString: ADMIN_URL });
 
-      adminPool = new Pool({ connectionString: ADMIN_URL });
-      await adminPool.query(`CREATE DATABASE "${testDbName}"`);
-
-      const dbAdminPool = new Pool({
-        connectionString: (() => {
-          const parsed = new URL(ADMIN_URL);
-          parsed.pathname = `/${testDbName}`;
-          return parsed.toString();
-        })(),
-      });
-
-      try {
-        const bootstrapSql = readFileSync(resolve(PACKAGE_DIR, 'sql/bootstrap_roles.sql'), 'utf8');
-        await dbAdminPool.query(bootstrapSql);
-        await dbAdminPool.query(
-          `ALTER ROLE migrator WITH PASSWORD '${migratorPassword.replace(/'/g, "''")}';`
+        const existingRolesRes = await adminPool.query<{ rolname: string }>(
+          `SELECT rolname
+           FROM pg_catalog.pg_roles
+           WHERE rolname = ANY($1::text[])
+           ORDER BY rolname ASC`,
+          [CLUSTER_ROLES]
         );
-        await dbAdminPool.query(
-          `ALTER ROLE app WITH PASSWORD '${appPassword.replace(/'/g, "''")}';`
-        );
-      } finally {
-        await dbAdminPool.end();
-      }
 
-      migrationUrl = buildRoleUrl(ADMIN_URL, testDbName, 'migrator', migratorPassword);
-      runtimeUrl = buildRoleUrl(ADMIN_URL, testDbName, 'app', appPassword);
+        if (existingRolesRes.rows.length > 0) {
+          const blockingRefs = await adminPool.query<{
+            role_name: string;
+            database_name: string;
+          }>(
+            `SELECT DISTINCT role_name, database_name
+             FROM (
+               SELECT
+                 r.rolname AS role_name,
+                 d.datname AS database_name
+               FROM pg_catalog.pg_shdepend sd
+               JOIN pg_catalog.pg_roles r ON r.oid = sd.refobjid
+               JOIN pg_catalog.pg_database d
+                 ON d.oid = CASE
+                   WHEN sd.dbid = 0 AND sd.classid = 'pg_catalog.pg_database'::regclass THEN sd.objid
+                   ELSE sd.dbid
+                 END
+               WHERE sd.refclassid = 'pg_catalog.pg_authid'::regclass
+                 AND r.rolname = ANY($1::text[])
+                 AND d.datname <> current_database()
+                 AND d.datname NOT LIKE $2
+               UNION
+               SELECT
+                 r.rolname AS role_name,
+                 d.datname AS database_name
+               FROM pg_catalog.pg_database d
+               JOIN pg_catalog.pg_roles r ON r.oid = d.datdba
+               WHERE r.rolname = ANY($1::text[])
+                 AND d.datname <> current_database()
+                 AND d.datname NOT LIKE $2
+             ) AS refs
+             ORDER BY role_name ASC, database_name ASC`,
+            [CLUSTER_ROLES, `${TEST_DB_PREFIX}%`]
+          );
 
-      execFileSync('npx', ['drizzle-kit', 'migrate'], {
-        cwd: PACKAGE_DIR,
-        env: {
-          ...process.env,
-          MIGRATION_DATABASE_URL: migrationUrl,
-        },
-        stdio: 'pipe',
-        shell: process.platform === 'win32',
-      });
+          if (blockingRefs.rows.length > 0) {
+            const detail = blockingRefs.rows
+              .map((row) => `${row.role_name} in database "${row.database_name}"`)
+              .join(', ');
+            throw new Error(
+              `Aborting preflight before modifying anything: cluster role(s) [${detail}] indicate ` +
+                `the cluster appears to host a project database. This suite only runs on a dedicated instance.`
+            );
+          }
 
-      migratorPool = new Pool({ connectionString: migrationUrl, max: 4 });
-      appPool = new Pool({ connectionString: runtimeUrl, max: 8 });
+          const staleTestDbs = await adminPool.query<{ datname: string }>(
+            `SELECT datname
+             FROM pg_catalog.pg_database
+             WHERE datname LIKE $1
+             ORDER BY datname ASC`,
+            [`${TEST_DB_PREFIX}%`]
+          );
+
+          for (const row of staleTestDbs.rows) {
+            await dropTestDatabaseIfExists(adminPool, row.datname);
+          }
+
+          await dropClusterRoles(adminPool);
+        }
+
+        const candidateDbName = `${TEST_DB_PREFIX}${randomBytes(6).toString('hex')}`;
+        migratorPassword = `mig_${randomBytes(12).toString('hex')}`;
+        appPassword = `app_${randomBytes(12).toString('hex')}`;
+
+        await adminPool.query(`CREATE DATABASE "${candidateDbName}"`);
+        testDbName = candidateDbName;
+        rolesManagedByRun = true;
+
+        const dbAdminPool = new Pool({
+          connectionString: (() => {
+            const parsed = new URL(ADMIN_URL);
+            parsed.pathname = `/${candidateDbName}`;
+            return parsed.toString();
+          })(),
+        });
+
+        try {
+          const bootstrapSql = readFileSync(
+            resolve(PACKAGE_DIR, 'sql/bootstrap_roles.sql'),
+            'utf8'
+          );
+          await dbAdminPool.query(bootstrapSql);
+          await dbAdminPool.query(
+            `ALTER ROLE migrator WITH PASSWORD '${migratorPassword.replace(/'/g, "''")}';`
+          );
+          await dbAdminPool.query(
+            `ALTER ROLE app WITH PASSWORD '${appPassword.replace(/'/g, "''")}';`
+          );
+        } finally {
+          await dbAdminPool.end();
+        }
+
+        migrationUrl = buildRoleUrl(ADMIN_URL, candidateDbName, 'migrator', migratorPassword);
+        runtimeUrl = buildRoleUrl(ADMIN_URL, candidateDbName, 'app', appPassword);
+
+        execFileSync('npx', ['drizzle-kit', 'migrate'], {
+          cwd: PACKAGE_DIR,
+          env: {
+            ...process.env,
+            MIGRATION_DATABASE_URL: migrationUrl,
+          },
+          stdio: 'pipe',
+          shell: process.platform === 'win32',
+        });
+
+        migratorPool = new Pool({ connectionString: migrationUrl, max: 4 });
+        appPool = new Pool({ connectionString: runtimeUrl, max: 8 });
+      }, cleanup);
     }, 60_000);
 
     afterAll(async () => {
-      await appPool?.end();
-      await migratorPool?.end();
-      if (adminPool && testDbName) {
-        await adminPool.query(
-          `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
-          [testDbName]
-        );
-        await adminPool.query(`DROP DATABASE IF EXISTS "${testDbName}"`);
-        await adminPool.end();
-      }
+      await cleanup();
     });
 
     it('verifies separated migrator and app role identities, ownership, and NOLOGIN audit_writer privileges', async () => {
@@ -549,9 +659,8 @@ describe.skipIf(!ADMIN_URL)(
     });
 
     it('enforces N-01 / D-01 effective table privilege matrix for app across all eight non-audit Batch 1 tables', async () => {
-      const regularTables = [
+      const writableTables = [
         'users',
-        'roles',
         'user_roles',
         'persons',
         'person_languages',
@@ -559,7 +668,8 @@ describe.skipIf(!ADMIN_URL)(
         'job_queue',
       ] as const;
 
-      const allTargetTables = [...regularTables, 'platform_owner'] as const;
+      const readOnlyTables = ['roles', 'platform_owner'] as const;
+      const allTargetTables = [...writableTables, ...readOnlyTables] as const;
       const allTablePrivileges = [
         'SELECT',
         'INSERT',
@@ -598,12 +708,12 @@ describe.skipIf(!ADMIN_URL)(
       expect(effectiveRes.rows).toHaveLength(allTargetTables.length);
 
       for (const row of effectiveRes.rows) {
-        const isPlatformOwner = row.table_name === 'platform_owner';
+        const isReadOnly = row.table_name === 'platform_owner' || row.table_name === 'roles';
         expect(row).toEqual({
           table_name: row.table_name,
           app_select: true,
-          app_insert: !isPlatformOwner,
-          app_update: !isPlatformOwner,
+          app_insert: !isReadOnly,
+          app_update: !isReadOnly,
           app_delete: false,
           app_truncate: false,
           app_references: false,
@@ -663,7 +773,7 @@ describe.skipIf(!ADMIN_URL)(
           expect(row.public_direct_privs).not.toContain(priv);
         }
 
-        if (row.table_name === 'platform_owner') {
+        if (row.table_name === 'platform_owner' || row.table_name === 'roles') {
           expect(row.app_direct_privs).toEqual(['SELECT']);
         } else {
           expect(row.app_direct_privs).toEqual(['INSERT', 'SELECT', 'UPDATE']);
@@ -694,10 +804,10 @@ describe.skipIf(!ADMIN_URL)(
             OR has_table_privilege(r.oid, format('public.%I', t.table_name), 'DELETE')
             OR has_table_privilege(r.oid, format('public.%I', t.table_name), 'TRUNCATE')
             OR (
-              t.table_name = 'platform_owner'
+              t.table_name IN ('platform_owner', 'roles')
               AND (
-                has_table_privilege(r.oid, 'public.platform_owner', 'INSERT')
-                OR has_table_privilege(r.oid, 'public.platform_owner', 'UPDATE')
+                has_table_privilege(r.oid, format('public.%I', t.table_name), 'INSERT')
+                OR has_table_privilege(r.oid, format('public.%I', t.table_name), 'UPDATE')
               )
             )
           )
@@ -706,7 +816,7 @@ describe.skipIf(!ADMIN_URL)(
       );
       expect(inheritedPrivilegeRoles.rows).toHaveLength(0);
 
-      for (const table of regularTables) {
+      for (const table of writableTables) {
         await expect(appPool.query(`DELETE FROM public.${table}`)).rejects.toMatchObject({
           code: '42501',
         });
@@ -714,6 +824,21 @@ describe.skipIf(!ADMIN_URL)(
           code: '42501',
         });
       }
+
+      await expect(
+        appPool.query(
+          "INSERT INTO public.roles (id, name, description) VALUES ('TEST_ROLE', 'Test Role', 'Blocked')"
+        )
+      ).rejects.toMatchObject({ code: '42501' });
+      await expect(
+        appPool.query("UPDATE public.roles SET name = 'Mutated' WHERE id = 'READER'")
+      ).rejects.toMatchObject({ code: '42501' });
+      await expect(appPool.query('DELETE FROM public.roles')).rejects.toMatchObject({
+        code: '42501',
+      });
+      await expect(appPool.query('TRUNCATE TABLE public.roles')).rejects.toMatchObject({
+        code: '42501',
+      });
 
       await expect(
         appPool.query(

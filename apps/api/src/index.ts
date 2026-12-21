@@ -1,6 +1,7 @@
 import type { Server } from 'node:http';
-import { closeDb } from '@hadeer/db';
+import { closeDb, setPoolErrorLogger } from '@hadeer/db';
 import { loadEnv, validateBootEnv } from './config/env.js';
+import { logger } from './logger.js';
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
@@ -34,8 +35,8 @@ export function createShutdownHandler(deps: ShutdownLifecycleDeps) {
   let exitCode = 0;
   let timedOut = false;
   const timeoutMs = deps.timeoutMs ?? SHUTDOWN_TIMEOUT_MS;
-  const log = deps.log ?? console.log;
-  const logError = deps.logError ?? console.error;
+  const log = deps.log ?? ((message: string) => logger.info(message));
+  const logError = deps.logError ?? ((message: string) => logger.error(message));
 
   const closeServer = (): Promise<void> =>
     new Promise((resolve, reject) => {
@@ -110,16 +111,21 @@ export async function startServer(): Promise<Server> {
   try {
     envConfig = validateBootEnv();
   } catch (err) {
-    console.error(`[API] Startup environment validation failed: ${formatSafeError(err)}`);
+    logger.error(`[API] Startup environment validation failed: ${formatSafeError(err)}`);
     process.exit(1);
   }
 
+  setPoolErrorLogger((fields, message) => {
+    logger.error(fields, message);
+  });
+
   // Import app after loadEnv() + validateBootEnv() so env configuration is already resolved.
-  const { app } = await import('./app.js');
+  const { createApp } = await import('./app.js');
+  const app = createApp({ corsOrigin: envConfig.corsOrigin, logger });
 
   const server = app.listen(envConfig.port, () => {
-    console.log(`[API] Server initialized and listening on http://localhost:${envConfig.port}`);
-    console.log(`[API] Health check available at http://localhost:${envConfig.port}/api/v1/health`);
+    logger.info(`[API] Server initialized and listening on http://localhost:${envConfig.port}`);
+    logger.info(`[API] Health check available at http://localhost:${envConfig.port}/api/v1/health`);
   });
 
   const shutdown = createShutdownHandler({

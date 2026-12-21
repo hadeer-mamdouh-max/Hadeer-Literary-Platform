@@ -4,5 +4,20 @@
  */
 
 export * from './client.js';
-export * from './audit.js';
+export {
+  AUDIT_GENESIS_PREVIOUS_HASH,
+  AUDIT_LEDGER_ADVISORY_LOCK_KEY,
+  AUDIT_LEDGER_ADVISORY_LOCK_KEY_HEX,
+  appendAuditEvent,
+  deriveAuditAdvisoryLockKey,
+  encodeAuditField,
+  verifyAuditLedgerInternal,
+} from './audit.js';
+export type {
+  AuditActorType,
+  AuditAppendInput,
+  AuditPreimageTextFields,
+  AuditVerifyResult,
+  QueryExecutor,
+} from './audit.js';
 export * from './schema/index.js';

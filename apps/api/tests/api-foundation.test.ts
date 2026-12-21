@@ -1,12 +1,15 @@
 import { after, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { Writable } from 'node:stream';
 import express, { type Request, type Response } from 'express';
 import type { AddressInfo } from 'node:net';
 import type { ApiErrorResponse, HealthResponse } from '@hadeer/types';
 import { z } from 'zod';
 import { app } from '../src/app.js';
 import { AppError } from '../src/errors/app-error.js';
+import { createLogger } from '../src/logger.js';
 import { errorHandler } from '../src/middleware/error-handler.js';
+import { createRequestLoggerMiddleware } from '../src/middleware/request-logger.js';
 import {
   requestContextMiddleware,
   type RequestContext,
@@ -133,7 +136,17 @@ describe('API Foundation & Migrated Health Endpoint', () => {
   });
 
   it('validates body, params, and query via Zod safeParse and formats all errors as ApiErrorResponse', async () => {
+    const loggedChunks: string[] = [];
+    const logStream = new Writable({
+      write(chunk, _encoding, callback) {
+        loggedChunks.push(chunk.toString('utf8'));
+        callback();
+      },
+    });
+    const testLogger = createLogger({ destination: logStream });
+
     const testApp = express();
+    testApp.use(createRequestLoggerMiddleware(testLogger));
     testApp.use(express.json());
     testApp.use(requestContextMiddleware);
 
@@ -163,8 +176,6 @@ describe('API Foundation & Migrated Health Endpoint', () => {
     });
 
     testApp.use(errorHandler);
-
-    const consoleMock = mock.method(console, 'error', () => {});
 
     await withServer(testApp, async (baseUrl) => {
       const validRes = await fetch(
@@ -218,6 +229,26 @@ describe('API Foundation & Migrated Health Endpoint', () => {
       assert.equal(JSON.stringify(unexpectedJson).includes('secret'), false);
     });
 
-    assert.equal(consoleMock.mock.callCount(), 1);
+    const logLines = loggedChunks
+      .join('')
+      .split(/\r?\n/)
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+    const combinedLogText = JSON.stringify(logLines);
+    assert.equal(combinedLogText.includes('secret connection string leaked'), false);
+    assert.equal(combinedLogText.includes('api-foundation.test.ts'), false);
+
+    const errorLogEntry = logLines.find(
+      (entry) =>
+        typeof entry.err === 'object' &&
+        entry.err !== null &&
+        (entry.err as { name?: unknown }).name === 'Error'
+    );
+    assert.ok(errorLogEntry);
+    const errObj = errorLogEntry.err as Record<string, unknown>;
+    assert.equal(errObj.name, 'Error');
+    assert.equal('message' in errObj, false);
+    assert.equal('stack' in errObj, false);
   });
 });

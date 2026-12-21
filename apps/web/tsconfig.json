@@ -1,6 +1,10 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@hadeer/types": ["../../packages/types/src/index.ts"]
+    },
     "module": "ESNext",
     "moduleResolution": "bundler",
     "jsx": "preserve",
