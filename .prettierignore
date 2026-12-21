@@ -5,4 +5,7 @@ coverage
 package-lock.json
 *.log
 next-env.d.ts
+packages/db/drizzle/meta/**
 docs/architecture/PHASE_0_BLUEPRINT.md
+docs/architecture/CONSOLIDATED_ARCHITECTURE_BASELINE.md
+docs/architecture/ARCHITECTURE_CLARIFICATIONS.md

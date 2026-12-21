@@ -47,7 +47,12 @@ function getClientErrorStatus(err: unknown): { status: number; type?: string } |
         ? candidate.statusCode
         : undefined;
 
-  if (rawStatus === undefined || !Number.isInteger(rawStatus) || rawStatus < 400 || rawStatus > 499) {
+  if (
+    rawStatus === undefined ||
+    !Number.isInteger(rawStatus) ||
+    rawStatus < 400 ||
+    rawStatus > 499
+  ) {
     return null;
   }
 

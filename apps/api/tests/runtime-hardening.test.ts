@@ -1,0 +1,359 @@
+import { afterEach, describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { cpSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { validateBootEnv } from '../src/config/env.js';
+import { createShutdownHandler, formatSafeError } from '../src/index.js';
+
+const execFileAsync = promisify(execFile);
+const API_DIR = resolve(__dirname, '..');
+const REPO_ROOT = resolve(API_DIR, '../..');
+const TSX_IMPORT_URL = pathToFileURL(require.resolve('tsx')).href;
+
+function killProcessTree(child: ChildProcess): Promise<void> {
+  return new Promise((resolveDone) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolveDone();
+      return;
+    }
+
+    child.once('exit', () => resolveDone());
+    child.kill('SIGTERM');
+    setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
+      resolveDone();
+    }, 3000).unref();
+  });
+}
+
+async function waitForHealth(baseUrl: string, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`${baseUrl}/api/v1/health`);
+      if (res.ok) {
+        return;
+      }
+    } catch {
+      // Server still starting.
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  throw new Error(`Timed out waiting for API server at ${baseUrl}`);
+}
+
+describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
+  const tempDirs: string[] = [];
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      const dir = tempDirs.pop();
+      if (dir) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('validates PORT, DATABASE_URL, and CORS_ORIGIN without leaking values', () => {
+    const valid = validateBootEnv({
+      PORT: '4050',
+      DATABASE_URL: 'postgresql://app:top-secret-password@127.0.0.1:5432/hadeer',
+      CORS_ORIGIN: 'https://hadeer.example.com',
+    });
+
+    assert.deepEqual(valid, {
+      port: 4050,
+      databaseUrl: 'postgresql://app:top-secret-password@127.0.0.1:5432/hadeer',
+      corsOrigin: 'https://hadeer.example.com',
+    });
+
+    const invalidCases: Array<{ env: NodeJS.ProcessEnv; forbiddenLeak?: string }> = [
+      {
+        env: { PORT: '0', DATABASE_URL: 'postgresql://app:pw@127.0.0.1:5432/db' },
+      },
+      {
+        env: { PORT: '70000', DATABASE_URL: 'postgresql://app:pw@127.0.0.1:5432/db' },
+        forbiddenLeak: '70000',
+      },
+      {
+        env: { PORT: 'not-a-port', DATABASE_URL: 'postgresql://app:pw@127.0.0.1:5432/db' },
+        forbiddenLeak: 'not-a-port',
+      },
+      {
+        env: { PORT: '4000' },
+      },
+      {
+        env: { PORT: '4000', DATABASE_URL: 'mysql://app:secret-mysql@127.0.0.1:3306/db' },
+        forbiddenLeak: 'secret-mysql',
+      },
+      {
+        env: {
+          PORT: '4000',
+          DATABASE_URL: 'postgresql://app:secret-pg@127.0.0.1:5432/db',
+          CORS_ORIGIN: 'ftp://bad-origin.example/path',
+        },
+        forbiddenLeak: 'secret-pg',
+      },
+      {
+        env: {
+          PORT: '4000',
+          DATABASE_URL: 'postgresql://app:secret-pg@127.0.0.1:5432/db',
+          CORS_ORIGIN: 'http://localhost:3000/trailing-path',
+        },
+        forbiddenLeak: 'trailing-path',
+      },
+    ];
+
+    for (const testCase of invalidCases) {
+      assert.throws(
+        () => validateBootEnv(testCase.env),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          if (testCase.forbiddenLeak) {
+            assert.equal(err.message.includes(testCase.forbiddenLeak), false);
+          }
+          return true;
+        }
+      );
+    }
+  });
+
+  it('exits with code 1 when started with missing or invalid environment variables', async () => {
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.DATABASE_URL;
+    delete cleanEnv.PORT;
+    delete cleanEnv.CORS_ORIGIN;
+
+    await assert.rejects(
+      execFileAsync(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
+        cwd: API_DIR,
+        env: {
+          ...cleanEnv,
+          DATABASE_URL: 'mysql://app:never-leak-this-secret@127.0.0.1:3306/db',
+        },
+      }),
+      (err: unknown) => {
+        const execErr = err as { code?: number; stderr?: string; stdout?: string };
+        assert.equal(execErr.code, 1);
+        assert.equal((execErr.stderr ?? '').includes('never-leak-this-secret'), false);
+        assert.equal((execErr.stdout ?? '').includes('never-leak-this-secret'), false);
+        return true;
+      }
+    );
+  });
+
+  it('loads root .env PORT=4999 via module-relative path even when launched from another cwd', async () => {
+    const fakeRepoRoot = mkdtempSync(join(tmpdir(), 'hadeer-env-root-'));
+    const unrelatedCwd = mkdtempSync(join(tmpdir(), 'hadeer-other-cwd-'));
+    tempDirs.push(fakeRepoRoot, unrelatedCwd);
+
+    writeFileSync(
+      join(fakeRepoRoot, 'package.json'),
+      JSON.stringify({ name: 'temp-root', private: true, workspaces: ['apps/api', 'packages/*'] })
+    );
+    writeFileSync(
+      join(fakeRepoRoot, '.env'),
+      [
+        'PORT=4999',
+        'DATABASE_URL=postgresql://app:placeholder@127.0.0.1:5432/hadeer_test',
+        'CORS_ORIGIN=http://localhost:3000',
+      ].join('\n')
+    );
+
+    const tempApiDir = join(fakeRepoRoot, 'apps', 'api');
+    mkdirSync(tempApiDir, { recursive: true });
+    cpSync(join(API_DIR, 'src'), join(tempApiDir, 'src'), { recursive: true });
+    cpSync(join(API_DIR, 'package.json'), join(tempApiDir, 'package.json'));
+
+    const junctionType = process.platform === 'win32' ? 'junction' : 'dir';
+    symlinkSync(join(REPO_ROOT, 'node_modules'), join(fakeRepoRoot, 'node_modules'), junctionType);
+    symlinkSync(join(REPO_ROOT, 'packages'), join(fakeRepoRoot, 'packages'), junctionType);
+
+    const childEnv = { ...process.env };
+    delete childEnv.PORT;
+    delete childEnv.DATABASE_URL;
+    delete childEnv.CORS_ORIGIN;
+
+    const child = spawn(
+      process.execPath,
+      ['--import', TSX_IMPORT_URL, join(tempApiDir, 'src', 'index.ts')],
+      {
+        cwd: unrelatedCwd,
+        env: childEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }
+    );
+
+    let stderr = '';
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+
+    try {
+      await waitForHealth('http://127.0.0.1:4999');
+
+      const healthRes = await fetch('http://127.0.0.1:4999/api/v1/health');
+      assert.equal(healthRes.status, 200);
+      assert.deepEqual(await healthRes.json(), { status: 'ok' });
+
+      const notFoundRes = await fetch('http://127.0.0.1:4999/api/v1/does-not-exist');
+      assert.equal(notFoundRes.status, 404);
+      assert.deepEqual(await notFoundRes.json(), {
+        error: {
+          code: 'NOT_FOUND',
+          message: 'Route not found.',
+        },
+      });
+    } catch (err) {
+      throw new Error(`${err instanceof Error ? err.message : String(err)}\nstderr: ${stderr}`);
+    } finally {
+      await killProcessTree(child);
+    }
+  });
+
+  it('deduplicates shutdown signals, closes server/connections/DB, and exits 0', async () => {
+    let closeCalls = 0;
+    let closeAllCalls = 0;
+    let closeIdleCalls = 0;
+    let closeDbCalls = 0;
+    const exitCodes: number[] = [];
+
+    const shutdown = createShutdownHandler({
+      server: {
+        close(cb) {
+          closeCalls += 1;
+          setTimeout(() => cb?.(), 10);
+          return this as never;
+        },
+        closeAllConnections() {
+          closeAllCalls += 1;
+        },
+        closeIdleConnections() {
+          closeIdleCalls += 1;
+        },
+      },
+      closeDatabase: async () => {
+        closeDbCalls += 1;
+      },
+      exit: (code) => exitCodes.push(code),
+      log: () => {},
+      logError: () => {},
+    });
+
+    await Promise.all([shutdown('SIGTERM'), shutdown('SIGINT')]);
+
+    assert.equal(closeCalls, 1);
+    assert.equal(closeIdleCalls, 1);
+    assert.equal(closeAllCalls, 1);
+    assert.equal(closeDbCalls, 1);
+    assert.deepEqual(exitCodes, [0]);
+  });
+
+  it('logs fatal error without masking it when cleanup throws and exits with code 1', async () => {
+    const errors: string[] = [];
+    const exitCodes: number[] = [];
+
+    const shutdown = createShutdownHandler({
+      server: {
+        close(cb) {
+          cb?.();
+          return this as never;
+        },
+        closeAllConnections() {},
+      },
+      closeDatabase: async () => {
+        throw new Error('pool close failed');
+      },
+      exit: (code) => exitCodes.push(code),
+      log: () => {},
+      logError: (msg) => errors.push(msg),
+    });
+
+    await shutdown('uncaughtException', new Error('fatal boom'));
+
+    assert.equal(
+      errors.some((m) => m.includes('fatal boom')),
+      true
+    );
+    assert.equal(
+      errors.some((m) => m.includes('pool close failed')),
+      true
+    );
+    assert.deepEqual(exitCodes, [1]);
+  });
+
+  it('forces exit 1 when graceful shutdown exceeds timeout', async () => {
+    const exitCodes: number[] = [];
+    let closeAllCalls = 0;
+
+    const shutdown = createShutdownHandler({
+      server: {
+        close() {
+          return this as never;
+        },
+        closeAllConnections() {
+          closeAllCalls += 1;
+        },
+      },
+      closeDatabase: async () => {},
+      exit: (code) => exitCodes.push(code),
+      timeoutMs: 30,
+      log: () => {},
+      logError: () => {},
+    });
+
+    void shutdown('SIGTERM');
+    await new Promise((r) => setTimeout(r, 100));
+
+    assert.equal(closeAllCalls, 1);
+    assert.deepEqual(exitCodes, [1]);
+  });
+
+  it('still calls closeDatabase and exits 1 when server.close fails during signal shutdown', async () => {
+    let closeDbCalls = 0;
+    const errors: string[] = [];
+    const exitCodes: number[] = [];
+
+    const shutdown = createShutdownHandler({
+      server: {
+        close(cb) {
+          cb?.(new Error('server close failure'));
+          return this as never;
+        },
+        closeAllConnections() {},
+      },
+      closeDatabase: async () => {
+        closeDbCalls += 1;
+      },
+      exit: (code) => exitCodes.push(code),
+      log: () => {},
+      logError: (msg) => errors.push(msg),
+    });
+
+    await shutdown('SIGTERM');
+
+    assert.equal(closeDbCalls, 1);
+    assert.equal(
+      errors.some((m) => m.includes('server close failure')),
+      true
+    );
+    assert.deepEqual(exitCodes, [1]);
+  });
+
+  it('redacts connection strings and credentials in formatSafeError', () => {
+    const formatted = formatSafeError(
+      new Error(
+        'connect failed for postgresql://app:super-secret@127.0.0.1:5432/hadeer password=abc'
+      )
+    );
+    assert.equal(formatted.includes('super-secret'), false);
+    assert.equal(formatted.includes('password=abc'), false);
+    assert.equal(formatted.includes('postgresql://[REDACTED]'), true);
+  });
+});

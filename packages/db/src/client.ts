@@ -11,14 +11,19 @@ const { Pool } = pg;
 
 export type Database = NodePgDatabase<typeof schema>;
 
-let poolInstance: pg.Pool | null = null;
-let dbInstance: Database | null = null;
+const poolInstances = new Map<string, pg.Pool>();
+const dbInstances = new Map<string, Database>();
 
-/**
- * Returns connection pool configuration options from environment.
- */
-export function getPoolConfig(connectionString?: string): PoolConfig {
-  const connectionUrl = connectionString || process.env.DATABASE_URL;
+const DEFAULT_DB_POOL_MAX = 20;
+const MAX_DB_POOL_MAX = 500;
+const DEFAULT_DB_IDLE_TIMEOUT_MS = 30000;
+const MAX_DB_IDLE_TIMEOUT_MS = 3600000;
+const DEFAULT_DB_CONNECT_TIMEOUT_MS = 5000;
+const MAX_DB_CONNECT_TIMEOUT_MS = 300000;
+
+function resolveConnectionUrl(connectionString?: string): string {
+  const raw = connectionString !== undefined ? connectionString : process.env.DATABASE_URL;
+  const connectionUrl = raw?.trim();
 
   if (!connectionUrl) {
     throw new Error(
@@ -27,53 +32,111 @@ export function getPoolConfig(connectionString?: string): PoolConfig {
     );
   }
 
+  return connectionUrl;
+}
+
+function parsePositiveIntEnv(name: string, defaultValue: number, maxValue: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) {
+    return defaultValue;
+  }
+
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid ${name}: expected an integer between 1 and ${maxValue}.`);
+  }
+
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > maxValue) {
+    throw new Error(`Invalid ${name}: expected an integer between 1 and ${maxValue}.`);
+  }
+
+  return parsed;
+}
+
+/**
+ * Returns connection pool configuration options from environment.
+ */
+export function getPoolConfig(connectionString?: string): PoolConfig {
+  const connectionUrl = resolveConnectionUrl(connectionString);
   const isProduction = process.env.NODE_ENV === 'production';
 
   return {
     connectionString: connectionUrl,
-    max: parseInt(process.env.DB_POOL_MAX || '20', 10),
-    idleTimeoutMillis: parseInt(process.env.DB_IDLE_TIMEOUT_MS || '30000', 10),
-    connectionTimeoutMillis: parseInt(process.env.DB_CONNECT_TIMEOUT_MS || '5000', 10),
+    // Cap pool size to prevent exhausting PostgreSQL max_connections under misconfiguration.
+    max: parsePositiveIntEnv('DB_POOL_MAX', DEFAULT_DB_POOL_MAX, MAX_DB_POOL_MAX),
+    // Cap idle timeout at 1 hour and connect timeout at 5 minutes to avoid hanging workers.
+    idleTimeoutMillis: parsePositiveIntEnv(
+      'DB_IDLE_TIMEOUT_MS',
+      DEFAULT_DB_IDLE_TIMEOUT_MS,
+      MAX_DB_IDLE_TIMEOUT_MS
+    ),
+    connectionTimeoutMillis: parsePositiveIntEnv(
+      'DB_CONNECT_TIMEOUT_MS',
+      DEFAULT_DB_CONNECT_TIMEOUT_MS,
+      MAX_DB_CONNECT_TIMEOUT_MS
+    ),
     ssl: isProduction ? { rejectUnauthorized: true } : undefined,
   };
 }
 
+function sanitizePoolErrorMessage(message: string): string {
+  return message
+    .replace(/\bpostgres(?:ql)?:\/\/[^\s'"]+/gi, 'postgresql://[REDACTED]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)([^@\s/]+)@/gi, '$1[REDACTED]@')
+    .replace(/\b(password|secret|token)=([^\s,;]+)/gi, '$1=[REDACTED]');
+}
+
 /**
- * Lazily initializes and returns the shared PostgreSQL pool singleton.
+ * Lazily initializes and returns the shared PostgreSQL pool keyed by connection string.
  */
 export function getPool(connectionString?: string): pg.Pool {
-  if (!poolInstance) {
-    const config = getPoolConfig(connectionString);
-    poolInstance = new Pool(config);
-
-    // Prevent unhandled errors on idle clients from crashing the process
-    poolInstance.on('error', (err: Error) => {
-      console.error('[DB] Unexpected error on idle PostgreSQL client:', err);
-    });
+  const connectionUrl = resolveConnectionUrl(connectionString);
+  const existing = poolInstances.get(connectionUrl);
+  if (existing) {
+    return existing;
   }
 
-  return poolInstance;
+  const config = getPoolConfig(connectionUrl);
+  const pool = new Pool(config);
+
+  // Prevent unhandled errors on idle clients from crashing the process without printing DSNs.
+  pool.on('error', (err: Error) => {
+    console.error(
+      '[DB] Unexpected error on idle PostgreSQL client:',
+      sanitizePoolErrorMessage(err.message)
+    );
+  });
+
+  poolInstances.set(connectionUrl, pool);
+  return pool;
 }
 
 /**
- * Lazily initializes and returns the shared Drizzle ORM client singleton.
+ * Lazily initializes and returns the shared Drizzle ORM client keyed by connection string.
  */
 export function getDb(connectionString?: string): Database {
-  if (!dbInstance) {
-    const pool = getPool(connectionString);
-    dbInstance = drizzle(pool, { schema });
+  const connectionUrl = resolveConnectionUrl(connectionString);
+  const existing = dbInstances.get(connectionUrl);
+  if (existing) {
+    return existing;
   }
 
-  return dbInstance;
+  const pool = getPool(connectionUrl);
+  const db = drizzle(pool, { schema });
+  dbInstances.set(connectionUrl, db);
+  return db;
 }
 
 /**
- * Gracefully terminates the connection pool during application shutdown.
+ * Gracefully terminates all created connection pools during application shutdown.
  */
 export async function closeDb(): Promise<void> {
-  if (poolInstance) {
-    await poolInstance.end();
-    poolInstance = null;
-    dbInstance = null;
+  const pools = Array.from(poolInstances.values());
+  poolInstances.clear();
+  dbInstances.clear();
+
+  if (pools.length > 0) {
+    await Promise.all(pools.map((pool) => pool.end()));
   }
 }
