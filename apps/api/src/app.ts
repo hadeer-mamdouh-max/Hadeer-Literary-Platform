@@ -1,38 +1,55 @@
 import express, { type Express } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
+import { resolveCorsOrigin } from './config/env.js';
+import { logger, type Logger } from './logger.js';
+import { createRequestLoggerMiddleware } from './middleware/request-logger.js';
 import { requestContextMiddleware } from './middleware/request-context.js';
 import { healthRouter } from './routes/health.route.js';
 import { notFoundHandler } from './middleware/not-found.js';
 import { errorHandler } from './middleware/error-handler.js';
 
-const app: Express = express();
+export interface CreateAppOptions {
+  corsOrigin?: string;
+  logger?: Logger;
+}
 
-// Security middleware
-app.use(helmet());
+export function createApp(config?: CreateAppOptions): Express {
+  const expressApp: Express = express();
 
-// CORS configuration based on environment
-const allowedOrigin = process.env.CORS_ORIGIN || 'http://localhost:3000';
-app.use(
-  cors({
-    origin: allowedOrigin,
-    credentials: true,
-  })
-);
+  // Structured request logging and X-Request-ID correlation (first in middleware chain)
+  expressApp.use(createRequestLoggerMiddleware(config?.logger ?? logger));
 
-// Standard JSON parser
-app.use(express.json());
+  // Security middleware
+  expressApp.use(helmet());
 
-// Explicit per-request context initialization
-app.use(requestContextMiddleware);
+  // CORS configuration based on explicit config or resolved environment origin
+  const allowedOrigin = config?.corsOrigin ?? resolveCorsOrigin();
+  expressApp.use(
+    cors({
+      origin: allowedOrigin,
+      credentials: true,
+    })
+  );
 
-// Application routes
-app.use(healthRouter);
+  // Standard JSON parser
+  expressApp.use(express.json());
 
-// Unmatched route 404 handler (registered after routes, before centralized error handler)
-app.use(notFoundHandler);
+  // Explicit per-request context initialization
+  expressApp.use(requestContextMiddleware);
 
-// Centralized Express error-handling middleware (registered last)
-app.use(errorHandler);
+  // Application routes
+  expressApp.use(healthRouter);
+
+  // Unmatched route 404 handler (registered after routes, before centralized error handler)
+  expressApp.use(notFoundHandler);
+
+  // Centralized Express error-handling middleware (registered last)
+  expressApp.use(errorHandler);
+
+  return expressApp;
+}
+
+const app: Express = createApp();
 
 export { app };

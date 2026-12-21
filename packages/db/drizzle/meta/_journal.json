@@ -43,6 +43,13 @@
       "when": 1797283100000,
       "tag": "0005_app_runtime_grants",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797400000000,
+      "tag": "0006_roles_select_only",
+      "breakpoints": true
     }
   ]
 }

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { closeDb, getDb, getPool, getPoolConfig } from '../src/client.js';
+import { closeDb, getDb, getPool, getPoolConfig, setPoolErrorLogger } from '../src/client.js';
 
 const ORIGINAL_ENV = {
   DATABASE_URL: process.env.DATABASE_URL,
@@ -18,8 +18,19 @@ function restoreEnv(): void {
   }
 }
 
-describe('@hadeer/db pool keying & env validation', () => {
+function createDeferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe('@hadeer/db pool keying, error logging & env validation', () => {
   afterEach(async () => {
+    setPoolErrorLogger(null);
     await closeDb();
     restoreEnv();
   });
@@ -91,21 +102,80 @@ describe('@hadeer/db pool keying & env validation', () => {
     }
   });
 
-  it('redacts DSNs and passwords when logging idle pool errors', () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+  it('redacts DSNs and passwords via registered pool error logger without calling console', () => {
+    const logged: Array<{ fields: Record<string, unknown>; message: string }> = [];
+    setPoolErrorLogger((fields, message) => {
+      logged.push({ fields, message });
+    });
+
+    const pool = getPool('postgresql://app:hidden-secret@127.0.0.1:5432/hadeer_test');
+    pool.emit(
+      'error',
+      new Error('failed postgresql://app:hidden-secret@127.0.0.1:5432/hadeer_test')
+    );
+
+    expect(logged).toHaveLength(1);
+    expect(logged[0]!.message).not.toContain('hidden-secret');
+    expect(logged[0]!.message).toContain('postgresql://[REDACTED]');
+    expect(logged[0]!.fields.event).toBe('db_pool_error');
+  });
+
+  it('writes one sanitized JSON line to process.stderr when no pool error logger is registered', () => {
+    setPoolErrorLogger(null);
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
     try {
-      const pool = getPool('postgresql://app:hidden-secret@127.0.0.1:5432/hadeer_test');
+      const pool = getPool('postgresql://app:stderr-secret@127.0.0.1:5432/hadeer_test');
       pool.emit(
         'error',
-        new Error('failed postgresql://app:hidden-secret@127.0.0.1:5432/hadeer_test')
+        new Error('idle fail postgresql://app:stderr-secret@127.0.0.1:5432/hadeer_test')
       );
 
-      expect(errorSpy).toHaveBeenCalledTimes(1);
-      const logged = errorSpy.mock.calls[0]?.map(String).join(' ') ?? '';
-      expect(logged).not.toContain('hidden-secret');
-      expect(logged).toContain('postgresql://[REDACTED]');
+      expect(stderrSpy).toHaveBeenCalledTimes(1);
+      const rawLine = String(stderrSpy.mock.calls[0]?.[0] ?? '');
+      expect(rawLine.endsWith('\n')).toBe(true);
+      expect(rawLine).not.toContain('stderr-secret');
+
+      const parsed = JSON.parse(rawLine) as Record<string, unknown>;
+      expect(parsed.level).toBe('error');
+      expect(parsed.event).toBe('db_pool_error');
+      expect(String(parsed.msg)).toContain('postgresql://[REDACTED]');
     } finally {
-      errorSpy.mockRestore();
+      stderrSpy.mockRestore();
     }
+  });
+
+  it('keeps draining pool during closeDb(), shares concurrent drains, returns fresh pool afterward, and clears failed entry', async () => {
+    const url = 'postgresql://app:drain-test@127.0.0.1:5432/hadeer_drain';
+    const pool1 = getPool(url);
+    const deferred1 = createDeferred<void>();
+    const endSpy1 = vi.spyOn(pool1, 'end').mockImplementation(() => deferred1.promise);
+
+    const closePromiseA = closeDb();
+    const closePromiseB = closeDb();
+
+    // Concurrent calls share a single drain, and getPool returns the draining pool during drain.
+    expect(endSpy1).toHaveBeenCalledTimes(1);
+    expect(getPool(url)).toBe(pool1);
+
+    deferred1.resolve();
+    await Promise.all([closePromiseA, closePromiseB]);
+
+    // After drain resolves, a fresh pool is returned.
+    const pool2 = getPool(url);
+    expect(pool2).not.toBe(pool1);
+
+    // Failed end() still removes the entry and propagates the error cleanly.
+    const deferredFail = createDeferred<void>();
+    vi.spyOn(pool2, 'end').mockImplementation(() => deferredFail.promise);
+
+    const failClose = closeDb();
+    expect(getPool(url)).toBe(pool2);
+    deferredFail.reject(new Error('pool end exploded'));
+
+    await expect(failClose).rejects.toThrow('pool end exploded');
+
+    const pool3 = getPool(url);
+    expect(pool3).not.toBe(pool2);
   });
 });

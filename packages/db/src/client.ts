@@ -11,8 +11,19 @@ const { Pool } = pg;
 
 export type Database = NodePgDatabase<typeof schema>;
 
+export type PoolErrorLogger = (fields: Record<string, unknown>, message: string) => void;
+
 const poolInstances = new Map<string, pg.Pool>();
 const dbInstances = new Map<string, Database>();
+let poolErrorLogger: PoolErrorLogger | null = null;
+let closeDbInFlight: Promise<void> | null = null;
+
+/**
+ * Registers or clears the logger hook invoked on idle PostgreSQL pool errors.
+ */
+export function setPoolErrorLogger(fn: PoolErrorLogger | null): void {
+  poolErrorLogger = fn;
+}
 
 const DEFAULT_DB_POOL_MAX = 20;
 const MAX_DB_POOL_MAX = 500;
@@ -102,9 +113,28 @@ export function getPool(connectionString?: string): pg.Pool {
 
   // Prevent unhandled errors on idle clients from crashing the process without printing DSNs.
   pool.on('error', (err: Error) => {
-    console.error(
-      '[DB] Unexpected error on idle PostgreSQL client:',
-      sanitizePoolErrorMessage(err.message)
+    const safeMessage = sanitizePoolErrorMessage(err.message);
+    const maybeCode = (err as { code?: unknown }).code;
+    const fields: Record<string, unknown> = {
+      event: 'db_pool_error',
+      errorName: err.name || 'Error',
+      ...(typeof maybeCode === 'string' || typeof maybeCode === 'number'
+        ? { errorCode: maybeCode }
+        : {}),
+    };
+
+    if (poolErrorLogger) {
+      poolErrorLogger(fields, safeMessage);
+      return;
+    }
+
+    process.stderr.write(
+      `${JSON.stringify({
+        level: 'error',
+        time: new Date().toISOString(),
+        ...fields,
+        msg: safeMessage,
+      })}\n`
     );
   });
 
@@ -130,13 +160,37 @@ export function getDb(connectionString?: string): Database {
 
 /**
  * Gracefully terminates all created connection pools during application shutdown.
+ * Concurrent calls share the active drain, and entries are removed only after `end()` completes.
  */
 export async function closeDb(): Promise<void> {
-  const pools = Array.from(poolInstances.values());
-  poolInstances.clear();
-  dbInstances.clear();
-
-  if (pools.length > 0) {
-    await Promise.all(pools.map((pool) => pool.end()));
+  if (closeDbInFlight) {
+    return closeDbInFlight;
   }
+
+  const entries = Array.from(poolInstances.entries());
+  if (entries.length === 0) {
+    dbInstances.clear();
+    return;
+  }
+
+  closeDbInFlight = (async () => {
+    try {
+      await Promise.all(
+        entries.map(async ([url, pool]) => {
+          try {
+            await pool.end();
+          } finally {
+            if (poolInstances.get(url) === pool) {
+              poolInstances.delete(url);
+            }
+            dbInstances.delete(url);
+          }
+        })
+      );
+    } finally {
+      closeDbInFlight = null;
+    }
+  })();
+
+  return closeDbInFlight;
 }

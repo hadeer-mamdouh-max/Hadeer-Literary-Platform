@@ -14,6 +14,7 @@
     "build": "npm run build --workspace=@hadeer/types && npm run build --workspace=@hadeer/db && npm run build --workspace=@hadeer/api && npm run build --workspace=@hadeer/web",
     "typecheck": "tsc -b && npm run typecheck --workspace=@hadeer/db && npm run typecheck --workspace=@hadeer/api && npm run typecheck --workspace=@hadeer/web",
     "test": "npm run test --workspace=@hadeer/api && npm run test --workspace=@hadeer/db",
+    "test:pg": "npm run test:pg --workspace=@hadeer/api && npm run test:pg --workspace=@hadeer/db",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check ."

@@ -145,6 +145,13 @@ function validateCorsOrigin(rawOrigin: string | undefined): string {
 }
 
 /**
+ * Resolves and validates `CORS_ORIGIN` without requiring `DATABASE_URL`.
+ */
+export function resolveCorsOrigin(env: NodeJS.ProcessEnv = process.env): string {
+  return validateCorsOrigin(env.CORS_ORIGIN);
+}
+
+/**
  * Validates required startup environment configuration without exposing raw values or secrets.
  */
 export function validateBootEnv(env: NodeJS.ProcessEnv = process.env): ValidatedBootEnv {

@@ -6,6 +6,7 @@
 import type { NextFunction, Request, Response } from 'express';
 import type { ApiErrorResponse } from '@hadeer/types';
 import { AppError } from '../errors/app-error.js';
+import { logger, serializeSafeError } from '../logger.js';
 
 interface ClientHttpError {
   status?: unknown;
@@ -64,7 +65,7 @@ function getClientErrorStatus(err: unknown): { status: number; type?: string } |
 
 export function errorHandler(
   err: unknown,
-  _req: Request,
+  req: Request,
   res: Response<ApiErrorResponse>,
   next: NextFunction
 ): void {
@@ -113,7 +114,8 @@ export function errorHandler(
     return;
   }
 
-  console.error('[API] Unhandled error:', err);
+  const activeLogger = req.log ?? logger;
+  activeLogger.error({ err: serializeSafeError(err) }, 'Unhandled internal server error');
   const payload: ApiErrorResponse = {
     error: {
       code: 'INTERNAL_SERVER_ERROR',
