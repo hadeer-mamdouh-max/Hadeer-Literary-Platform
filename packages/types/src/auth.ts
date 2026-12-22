@@ -93,3 +93,83 @@ export const ROLE_CAPABILITIES: Record<PlatformRole, readonly Capability[]> = {
  * Unconditional sovereign capabilities granted to the singleton Platform Owner (Baseline §6.2, ADR-07).
  */
 export const PLATFORM_OWNER_CAPABILITIES: readonly Capability[] = CAPABILITIES;
+
+/**
+ * Authoritative Authentication audit event registry (Batch C D1).
+ */
+export const AUTH_AUDIT_EVENTS = {
+  LOGIN_SUCCEEDED: 'auth.login.succeeded',
+  LOGIN_FAILED: 'auth.login.failed',
+  TOTP_ENABLED: 'auth.totp.enabled',
+  TOTP_DISABLED: 'auth.totp.disabled',
+  SESSION_REVOKED: 'auth.session.revoked',
+} as const;
+
+export type AuthAuditEvent = (typeof AUTH_AUDIT_EVENTS)[keyof typeof AUTH_AUDIT_EVENTS];
+
+export type AuthenticationLevel = 'password' | 'mfa';
+
+export interface AuthenticatedPrincipal {
+  readonly userId: string;
+  readonly sessionId: string;
+  readonly roles: readonly PlatformRole[];
+  readonly personId: string | null;
+  readonly authenticatedAt: string;
+  readonly authenticationLevel: AuthenticationLevel;
+}
+
+const ZOD_PRACTICAL_EMAIL_RE =
+  /^(?:[A-Za-z0-9_'+-]+\.)*[A-Za-z0-9_'+-]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9][A-Za-z0-9-]*\.)+[A-Za-z]{2,}$/;
+
+/**
+ * Pure email normalization helper (Batch C D6):
+ * trims outer whitespace, lowercases, validates format without provider-specific transforms.
+ */
+export function normalizeEmail(input: string): string {
+  const normalized = input.trim().toLowerCase();
+  if (
+    normalized.length === 0 ||
+    normalized.length > 255 ||
+    !ZOD_PRACTICAL_EMAIL_RE.test(normalized)
+  ) {
+    throw new Error('Invalid email address.');
+  }
+  return normalized;
+}
+
+export interface AuthSessionResponse {
+  authenticated: true;
+  principal: AuthenticatedPrincipal;
+  capabilities: readonly Capability[];
+  csrfToken: string;
+  totpEnabled: boolean;
+}
+
+export type AuthLoginResponse =
+  | {
+      status: 'AUTHENTICATED';
+      principal: AuthenticatedPrincipal;
+      capabilities: readonly Capability[];
+      csrfToken: string;
+      totpEnabled: boolean;
+    }
+  | {
+      status: 'MFA_REQUIRED';
+      expiresAt: string;
+      csrfToken: string;
+    };
+
+export interface AuthTotpEnrollResponse {
+  status: 'PENDING_VERIFICATION';
+  expiresAt: string;
+  provisioningUri: string;
+  manualEntryKey: string;
+}
+
+export interface AuthTotpStatusResponse {
+  totpEnabled: boolean;
+}
+
+export interface AuthStatusResponse {
+  status: 'ok';
+}

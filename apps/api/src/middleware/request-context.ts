@@ -4,15 +4,15 @@
  */
 
 import type { NextFunction, Request, Response } from 'express';
-import type { Capability } from '@hadeer/types';
+import type { AuthenticatedPrincipal, Capability } from '@hadeer/types';
 
 /**
  * Explicit per-request context passed from thin routes into domain services.
- * Pre-Phase-4 foundation keeps `principal` strictly `null` and `capabilities` empty
- * until authentication and authorization are implemented in Phase 4.
+ * Populated by authentication middleware when a live server-side session is validated;
+ * unauthenticated requests strictly retain `principal: null` and `capabilities: []`.
  */
 export interface RequestContext {
-  readonly principal: null;
+  readonly principal: AuthenticatedPrincipal | null;
   readonly capabilities: readonly Capability[];
 }
 

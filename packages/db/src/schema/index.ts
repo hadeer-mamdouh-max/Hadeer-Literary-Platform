@@ -14,9 +14,11 @@ import {
   users,
 } from './identity.js';
 import { auditLedger, jobQueue } from './operations.js';
+import { authRateLimitAttempts, mfaChallenges, userSessions, userTotpState } from './auth.js';
 
 export * from './identity.js';
 export * from './operations.js';
+export * from './auth.js';
 
 export const schema = {
   users,
@@ -28,4 +30,8 @@ export const schema = {
   organizationMemberships,
   auditLedger,
   jobQueue,
+  userSessions,
+  mfaChallenges,
+  userTotpState,
+  authRateLimitAttempts,
 };
