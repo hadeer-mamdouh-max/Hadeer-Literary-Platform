@@ -121,7 +121,12 @@ export async function startServer(): Promise<Server> {
 
   // Import app after loadEnv() + validateBootEnv() so env configuration is already resolved.
   const { createApp } = await import('./app.js');
-  const app = createApp({ corsOrigin: envConfig.corsOrigin, logger });
+  const app = createApp({
+    corsOrigin: envConfig.corsOrigin,
+    logger,
+    totpEncryptionKey: envConfig.totpEncryptionKey,
+    trustProxy: envConfig.trustProxy,
+  });
 
   const server = app.listen(envConfig.port, () => {
     logger.info(`[API] Server initialized and listening on http://localhost:${envConfig.port}`);

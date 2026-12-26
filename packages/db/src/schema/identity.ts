@@ -84,6 +84,7 @@ export const users = pgTable(
       sql`account_status IN ('PENDING_VERIFICATION', 'ACTIVE', 'SUSPENDED', 'DEACTIVATED')`
     ),
     check('chk_users_reader_no_person', sql`user_type <> 'READER' OR person_id IS NULL`),
+    check('chk_users_email_normalized', sql`email = LOWER(BTRIM(email))`),
     index('idx_users_email_status').on(table.email, table.accountStatus),
   ]
 );

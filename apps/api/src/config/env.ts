@@ -11,11 +11,15 @@ export interface ValidatedBootEnv {
   readonly port: number;
   readonly databaseUrl: string;
   readonly corsOrigin: string;
+  readonly totpEncryptionKey: Buffer;
+  readonly trustProxy: boolean;
 }
 
 const DEFAULT_PORT = 4000;
 const MAX_PORT = 65535;
 const DEFAULT_CORS_ORIGIN = 'http://localhost:3000';
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const TOTP_KEY_BYTES = 32;
 
 let envLoaded = false;
 
@@ -145,6 +149,36 @@ function validateCorsOrigin(rawOrigin: string | undefined): string {
 }
 
 /**
+ * Strictly decodes and validates a 32-byte Base64 `TOTP_ENCRYPTION_KEY` without exposing key material.
+ */
+export function parseTotpEncryptionKey(rawKey: string | undefined): Buffer {
+  if (rawKey === undefined || rawKey.trim().length === 0) {
+    throw new Error('Missing TOTP_ENCRYPTION_KEY environment variable.');
+  }
+
+  const trimmed = rawKey.trim();
+  if (!STRICT_BASE64_RE.test(trimmed)) {
+    throw new Error('Invalid TOTP_ENCRYPTION_KEY: must be valid canonical Base64.');
+  }
+
+  const decoded = Buffer.from(trimmed, 'base64');
+  if (decoded.length !== TOTP_KEY_BYTES || decoded.toString('base64') !== trimmed) {
+    throw new Error(
+      `Invalid TOTP_ENCRYPTION_KEY: decoded key must be exactly ${TOTP_KEY_BYTES} bytes.`
+    );
+  }
+
+  return decoded;
+}
+
+/**
+ * Resolves Express `trust proxy` configuration safely (defaults strictly to `false`).
+ */
+export function resolveTrustProxy(): boolean {
+  return false;
+}
+
+/**
  * Resolves and validates `CORS_ORIGIN` without requiring `DATABASE_URL`.
  */
 export function resolveCorsOrigin(env: NodeJS.ProcessEnv = process.env): string {
@@ -159,5 +193,7 @@ export function validateBootEnv(env: NodeJS.ProcessEnv = process.env): Validated
     port: validatePort(env.PORT),
     databaseUrl: validateDatabaseUrl(env.DATABASE_URL),
     corsOrigin: validateCorsOrigin(env.CORS_ORIGIN),
+    totpEncryptionKey: parseTotpEncryptionKey(env.TOTP_ENCRYPTION_KEY),
+    trustProxy: resolveTrustProxy(),
   };
 }

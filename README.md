@@ -26,7 +26,7 @@ hadeer-literary-platform/
 
 ## Prerequisites
 
-- **Node.js**: `v20.x` or higher (verified on `v24.x`)
+- **Node.js**: `v24.7.0` or higher (built-in `crypto.argon2` support required)
 - **npm**: `v10.x` or higher (verified on `v11.x`)
 
 ---

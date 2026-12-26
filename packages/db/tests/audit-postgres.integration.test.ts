@@ -658,7 +658,7 @@ describe.skipIf(!ADMIN_URL)(
       expect(tamperedVerify.brokenSequence).toBe(first.sequenceNumber);
     });
 
-    it('enforces N-01 / D-01 effective table privilege matrix for app across all eight non-audit Batch 1 tables', async () => {
+    it('enforces N-01 / D-01 effective table privilege matrix for app across Batch 1, Batch B, and Batch C tables', async () => {
       const writableTables = [
         'users',
         'user_roles',
@@ -666,10 +666,14 @@ describe.skipIf(!ADMIN_URL)(
         'person_languages',
         'organization_memberships',
         'job_queue',
+        'user_sessions',
+        'mfa_challenges',
+        'user_totp_state',
       ] as const;
 
+      const rateLimitTables = ['auth_rate_limit_attempts'] as const;
       const readOnlyTables = ['roles', 'platform_owner'] as const;
-      const allTargetTables = [...writableTables, ...readOnlyTables] as const;
+      const allTargetTables = [...writableTables, ...rateLimitTables, ...readOnlyTables] as const;
       const allTablePrivileges = [
         'SELECT',
         'INSERT',
@@ -709,12 +713,13 @@ describe.skipIf(!ADMIN_URL)(
 
       for (const row of effectiveRes.rows) {
         const isReadOnly = row.table_name === 'platform_owner' || row.table_name === 'roles';
+        const isRateLimit = row.table_name === 'auth_rate_limit_attempts';
         expect(row).toEqual({
           table_name: row.table_name,
           app_select: true,
           app_insert: !isReadOnly,
-          app_update: !isReadOnly,
-          app_delete: false,
+          app_update: !isReadOnly && !isRateLimit,
+          app_delete: isRateLimit,
           app_truncate: false,
           app_references: false,
           app_trigger: false,
@@ -775,6 +780,8 @@ describe.skipIf(!ADMIN_URL)(
 
         if (row.table_name === 'platform_owner' || row.table_name === 'roles') {
           expect(row.app_direct_privs).toEqual(['SELECT']);
+        } else if (row.table_name === 'auth_rate_limit_attempts') {
+          expect(row.app_direct_privs).toEqual(['DELETE', 'INSERT', 'SELECT']);
         } else {
           expect(row.app_direct_privs).toEqual(['INSERT', 'SELECT', 'UPDATE']);
         }
@@ -801,8 +808,15 @@ describe.skipIf(!ADMIN_URL)(
         WHERE r.rolname <> 'app'
           AND (
             r.rolsuper
-            OR has_table_privilege(r.oid, format('public.%I', t.table_name), 'DELETE')
             OR has_table_privilege(r.oid, format('public.%I', t.table_name), 'TRUNCATE')
+            OR (
+              t.table_name <> 'auth_rate_limit_attempts'
+              AND has_table_privilege(r.oid, format('public.%I', t.table_name), 'DELETE')
+            )
+            OR (
+              t.table_name = 'auth_rate_limit_attempts'
+              AND has_table_privilege(r.oid, 'public.auth_rate_limit_attempts', 'UPDATE')
+            )
             OR (
               t.table_name IN ('platform_owner', 'roles')
               AND (
@@ -824,6 +838,15 @@ describe.skipIf(!ADMIN_URL)(
           code: '42501',
         });
       }
+
+      await expect(
+        appPool.query("UPDATE public.auth_rate_limit_attempts SET scope = 'totp'")
+      ).rejects.toMatchObject({ code: '42501' });
+      await expect(
+        appPool.query('TRUNCATE TABLE public.auth_rate_limit_attempts')
+      ).rejects.toMatchObject({
+        code: '42501',
+      });
 
       await expect(
         appPool.query(
