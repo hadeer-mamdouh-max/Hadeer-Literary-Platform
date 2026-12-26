@@ -19,7 +19,11 @@ import {
 import { decryptTotpSecret, encryptTotpSecret } from '../../src/security/encryption.js';
 import { hashPassword } from '../../src/security/password.js';
 import { hashOpaqueToken } from '../../src/security/tokens.js';
-import { generateTotpCode } from '../../src/security/totp.js';
+import {
+  generateTotpCode,
+  generateTotpCodeForStep,
+  getTotpTimeStep,
+} from '../../src/security/totp.js';
 import {
   activateTotp,
   disableTotp,
@@ -661,29 +665,73 @@ describe('PostgreSQL 16 Batch C Authentication, Hardening (FIX 1-12) & T2 Integr
     );
     assert.equal(pendingAfterMfaBurstRes.rows[0]?.cnt, 0);
 
-    // Existing user-scoped TOTP limit remains 5 per 15 minutes (test from a fresh IP so totp_ip does not trigger first)
-    const userScopedStart = await loginWithPassword(email, 'MfaSecretPass#2026', {
-      ipAddress: '198.51.100.88',
+    // Existing user-scoped TOTP limit remains 5 per 15 minutes using an isolated user with active TOTP
+    // and one clean IP distinct from the F8 HTTP burst IP across all 6 verification attempts.
+    const totpRateLimitUserId = randomUUID();
+    const totpRateLimitEmail = `totp-limit.${totpRateLimitUserId}@example.com`;
+    const totpRateLimitPassword = 'TotpLimitPass#2026';
+    const totpRateLimitPasswordHash = await hashPassword(totpRateLimitPassword);
+    const userScopedTotpIp = '198.51.100.88';
+
+    await runtimePool.query(
+      `INSERT INTO public.users (id, email, password_hash, user_type, account_status)
+       VALUES ($1, $2, $3, 'READER', 'ACTIVE')`,
+      [totpRateLimitUserId, totpRateLimitEmail, totpRateLimitPasswordHash]
+    );
+
+    const preTotpLogin = await loginWithPassword(totpRateLimitEmail, totpRateLimitPassword, {
+      ipAddress: userScopedTotpIp,
+      userAgent: 'integration-test',
+    });
+    assert.equal(preTotpLogin.status, 'AUTHENTICATED');
+
+    const totpEnroll = await enrollTotp(totpRateLimitUserId, { currentKey: TEST_TOTP_KEY });
+    const totpActivated = await activateTotp(
+      totpRateLimitUserId,
+      preTotpLogin.principal.sessionId,
+      generateTotpCode(totpEnroll.manualEntryKey),
+      { currentKey: TEST_TOTP_KEY },
+      { ipAddress: userScopedTotpIp, userAgent: 'integration-test' }
+    );
+    assert.equal('totpEnabled' in totpActivated && totpActivated.totpEnabled, true);
+
+    const userScopedStart = await loginWithPassword(totpRateLimitEmail, totpRateLimitPassword, {
+      ipAddress: userScopedTotpIp,
       userAgent: 'integration-test',
     });
     assert.equal(userScopedStart.status, 'MFA_REQUIRED');
+
+    const baseStep = getTotpTimeStep();
+    const forbiddenCodes = new Set(
+      [-1n, 0n, 1n, 2n, 3n, 4n].map((offset) =>
+        generateTotpCodeForStep(totpEnroll.manualEntryKey, baseStep + offset)
+      )
+    );
+    let wrongTotpCode = '';
+    for (let candidate = 0; candidate <= forbiddenCodes.size; candidate += 1) {
+      const formatted = String(candidate).padStart(6, '0');
+      if (!forbiddenCodes.has(formatted)) {
+        wrongTotpCode = formatted;
+        break;
+      }
+    }
     for (let i = 0; i < 5; i += 1) {
       await assert.rejects(
         () =>
           verifyMfaLoginChallenge(
             userScopedStart.rawChallengeToken,
-            '000000',
+            wrongTotpCode,
             { currentKey: TEST_TOTP_KEY },
-            { ipAddress: `198.51.100.${90 + i}`, userAgent: 'integration-test' }
+            { ipAddress: userScopedTotpIp, userAgent: 'integration-test' }
           ),
         (err: unknown) => err instanceof Error
       );
     }
     const sixthUserScoped = await verifyMfaLoginChallenge(
       userScopedStart.rawChallengeToken,
-      '000000',
+      wrongTotpCode,
       { currentKey: TEST_TOTP_KEY },
-      { ipAddress: '198.51.100.99', userAgent: 'integration-test' }
+      { ipAddress: userScopedTotpIp, userAgent: 'integration-test' }
     );
     assert.equal(sixthUserScoped.status, 'RATE_LIMITED');
 
