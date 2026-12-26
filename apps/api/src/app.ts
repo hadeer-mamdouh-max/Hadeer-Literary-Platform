@@ -1,7 +1,13 @@
 import express, { type Express } from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
-import { parseTotpEncryptionKey, resolveCorsOrigin, resolveTrustProxy } from './config/env.js';
+import {
+  parseOptionalPreviousTotpEncryptionKey,
+  parseTotpEncryptionKey,
+  resolveCorsOrigin,
+  resolveTrustProxy,
+  type ExpressTrustProxySetting,
+} from './config/env.js';
 import { logger, type Logger } from './logger.js';
 import { createRequestLoggerMiddleware } from './middleware/request-logger.js';
 import { requestContextMiddleware } from './middleware/request-context.js';
@@ -16,7 +22,9 @@ export interface CreateAppOptions {
   corsOrigin?: string;
   logger?: Logger;
   totpEncryptionKey?: Buffer;
-  trustProxy?: boolean;
+  totpEncryptionKeyPrevious?: Buffer;
+  secureCookies?: boolean;
+  trustProxy?: ExpressTrustProxySetting;
   sessionLoader?: SessionLoader;
 }
 
@@ -52,9 +60,16 @@ export function createApp(config?: CreateAppOptions): Express {
   // Application routes
   expressApp.use(healthRouter);
   expressApp.use(
-    createAuthRouter(
-      () => config?.totpEncryptionKey ?? parseTotpEncryptionKey(process.env.TOTP_ENCRYPTION_KEY)
-    )
+    createAuthRouter({
+      secureCookies: config?.secureCookies ?? false,
+      getTotpKeyRing: () => ({
+        currentKey:
+          config?.totpEncryptionKey ?? parseTotpEncryptionKey(process.env.TOTP_ENCRYPTION_KEY),
+        previousKey:
+          config?.totpEncryptionKeyPrevious ??
+          parseOptionalPreviousTotpEncryptionKey(process.env.TOTP_ENCRYPTION_KEY_PREVIOUS),
+      }),
+    })
   );
 
   // Unmatched route 404 handler (registered after routes, before centralized error handler)

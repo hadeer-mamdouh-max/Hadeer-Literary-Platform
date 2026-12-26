@@ -1,6 +1,6 @@
 /**
  * @file apps/api/src/security/encryption.ts
- * Versioned AES-256-GCM encryption/decryption for stored TOTP secrets (Batch C D3).
+ * Versioned AES-256-GCM encryption/decryption and zero-downtime key rotation for stored TOTP secrets.
  */
 
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
@@ -9,6 +9,19 @@ const VERSION_PREFIX = 'v1';
 const KEY_BYTES = 32;
 const IV_BYTES = 12;
 const AUTH_TAG_BYTES = 16;
+
+export interface TotpKeyRing {
+  readonly currentKey: Buffer;
+  readonly previousKey?: Buffer;
+}
+
+export class TotpDecryptionError extends Error {
+  constructor(message: string = 'Unable to decrypt TOTP secret with configured keys.') {
+    super(message);
+    this.name = 'TotpDecryptionError';
+    Object.setPrototypeOf(this, new.target.prototype);
+  }
+}
 
 function assertValidKey(key: Buffer): void {
   if (!Buffer.isBuffer(key) || key.length !== KEY_BYTES) {
@@ -54,7 +67,7 @@ export function encryptTotpSecret(plaintext: string, key: Buffer): string {
 }
 
 /**
- * Decrypts and authenticates a versioned AES-256-GCM encrypted TOTP secret.
+ * Decrypts and authenticates a versioned AES-256-GCM encrypted TOTP secret using a single key.
  */
 export function decryptTotpSecret(storedPayload: string, key: Buffer): string {
   assertValidKey(key);
@@ -75,4 +88,37 @@ export function decryptTotpSecret(storedPayload: string, key: Buffer): string {
 
   const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
   return plaintext.toString('utf8');
+}
+
+/**
+ * Decrypts with `currentKey` first and falls back to `previousKey` when configured.
+ * Throws `TotpDecryptionError` without exposing keys or ciphertext if all keys fail.
+ */
+export function decryptTotpSecretWithKeyRing(
+  storedPayload: string,
+  keyRing: TotpKeyRing
+): { plaintext: string; usedPreviousKey: boolean } {
+  assertValidKey(keyRing.currentKey);
+  if (keyRing.previousKey !== undefined) {
+    assertValidKey(keyRing.previousKey);
+  }
+
+  try {
+    return {
+      plaintext: decryptTotpSecret(storedPayload, keyRing.currentKey),
+      usedPreviousKey: false,
+    };
+  } catch {
+    if (keyRing.previousKey !== undefined) {
+      try {
+        return {
+          plaintext: decryptTotpSecret(storedPayload, keyRing.previousKey),
+          usedPreviousKey: true,
+        };
+      } catch {
+        throw new TotpDecryptionError();
+      }
+    }
+    throw new TotpDecryptionError();
+  }
 }

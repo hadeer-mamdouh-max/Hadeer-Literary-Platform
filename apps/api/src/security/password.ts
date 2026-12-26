@@ -147,3 +147,9 @@ export async function runDummyPasswordVerification(plaintext: string): Promise<v
     tagLength: TAG_BYTES,
   });
 }
+
+export const passwordVerifier = {
+  hashPassword,
+  verifyPassword,
+  runDummyPasswordVerification,
+};

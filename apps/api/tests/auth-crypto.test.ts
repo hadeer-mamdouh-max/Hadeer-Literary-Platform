@@ -8,8 +8,18 @@ import {
   ROLE_CAPABILITIES,
 } from '@hadeer/types';
 import { resolveCapabilitiesForRoles } from '../src/auth/capabilities.js';
+import {
+  MFA_CHALLENGE_LIFETIME_SECONDS,
+  SESSION_ABSOLUTE_LIFETIME_SECONDS,
+  SESSION_IDLE_TIMEOUT_SECONDS,
+} from '../src/auth/cookies.js';
 import { createLogger, REDACT_PATHS } from '../src/logger.js';
-import { decryptTotpSecret, encryptTotpSecret } from '../src/security/encryption.js';
+import {
+  decryptTotpSecret,
+  decryptTotpSecretWithKeyRing,
+  encryptTotpSecret,
+  TotpDecryptionError,
+} from '../src/security/encryption.js';
 import {
   hashPassword,
   runDummyPasswordVerification,
@@ -19,6 +29,12 @@ import {
   AUTH_RATE_LIMIT_POLICY,
   deriveRateLimitAdvisoryLockKey,
   deriveRateLimitBucketKey,
+  getArgon2SemaphoreMetrics,
+  LOGIN_MAX_ATTEMPTS_PER_EMAIL_IP,
+  LOGIN_MAX_ATTEMPTS_PER_IP,
+  MAX_CONCURRENT_ARGON2,
+  resetArgon2SemaphoreStats,
+  runWithArgon2Semaphore,
 } from '../src/security/rate-limit.js';
 import {
   constantTimeEqualHex,
@@ -97,6 +113,21 @@ describe('Batch C Auth Cryptography, TOTP, Email Normalization & Rate-Limit Keys
     // Unsupported version prefix or short key must reject
     assert.throws(() => decryptTotpSecret(`v2:${parts[1]}:${parts[2]}:${parts[3]}`, key));
     assert.throws(() => encryptTotpSecret(secret, Buffer.alloc(16, 1)));
+
+    // Key ring fallback & error isolation (FIX 4)
+    const rotatedOut = encryptTotpSecret(secret, wrongKey);
+    assert.deepEqual(
+      decryptTotpSecretWithKeyRing(encryptedA, { currentKey: key, previousKey: wrongKey }),
+      { plaintext: secret, usedPreviousKey: false }
+    );
+    assert.deepEqual(
+      decryptTotpSecretWithKeyRing(rotatedOut, { currentKey: key, previousKey: wrongKey }),
+      { plaintext: secret, usedPreviousKey: true }
+    );
+    assert.throws(
+      () => decryptTotpSecretWithKeyRing(rotatedOut, { currentKey: key }),
+      (err: unknown) => err instanceof TotpDecryptionError
+    );
   });
 
   it('reproduces all RFC 6238 Appendix B SHA-1 8-digit vectors and matching 6-digit truncation', () => {
@@ -195,18 +226,42 @@ describe('Batch C Auth Cryptography, TOTP, Email Normalization & Rate-Limit Keys
     assert.equal(constantTimeEqualHex('abc', 'abcd'), false);
 
     assert.equal(AUTH_RATE_LIMIT_POLICY.login.maxFailedAttempts, 5);
+    assert.equal(LOGIN_MAX_ATTEMPTS_PER_EMAIL_IP, 5);
+    assert.equal(LOGIN_MAX_ATTEMPTS_PER_IP, 25);
+    assert.equal(AUTH_RATE_LIMIT_POLICY.login_ip.maxFailedAttempts, 25);
     assert.equal(AUTH_RATE_LIMIT_POLICY.login.windowMinutes, 15);
     assert.equal(AUTH_RATE_LIMIT_POLICY.totp.maxFailedAttempts, 5);
     assert.equal(AUTH_RATE_LIMIT_POLICY.totp.windowMinutes, 15);
+    assert.equal(SESSION_IDLE_TIMEOUT_SECONDS, 7200);
+    assert.equal(SESSION_ABSOLUTE_LIFETIME_SECONDS, 43200);
+    assert.equal(MFA_CHALLENGE_LIFETIME_SECONDS, 300);
+    assert.equal(MAX_CONCURRENT_ARGON2, 4);
 
     const bucketLogin = deriveRateLimitBucketKey('login', 'user@example.com', '127.0.0.1');
+    const bucketIp = deriveRateLimitBucketKey('login_ip', '', '127.0.0.1');
     const bucketTotp = deriveRateLimitBucketKey('totp', 'user@example.com', '127.0.0.1');
     assert.match(bucketLogin, /^[0-9a-f]{64}$/);
+    assert.notEqual(bucketLogin, bucketIp);
     assert.notEqual(bucketLogin, bucketTotp);
 
     const lockKey = deriveRateLimitAdvisoryLockKey(bucketLogin);
     assert.equal(typeof lockKey, 'bigint');
     assert.ok(lockKey >= -(2n ** 63n) && lockKey <= 2n ** 63n - 1n);
     assert.equal(deriveRateLimitAdvisoryLockKey(bucketLogin), lockKey);
+  });
+
+  it('caps concurrent Argon2 operations at MAX_CONCURRENT_ARGON2 = 4 via semaphore (FIX 1)', async () => {
+    resetArgon2SemaphoreStats();
+    await Promise.all(
+      Array.from({ length: 10 }, () =>
+        runWithArgon2Semaphore(async () => {
+          await new Promise((r) => setTimeout(r, 15));
+        })
+      )
+    );
+    const metrics = getArgon2SemaphoreMetrics();
+    assert.equal(metrics.limit, 4);
+    assert.equal(metrics.activeCount, 0);
+    assert.ok(metrics.maxObservedCount > 1 && metrics.maxObservedCount <= 4);
   });
 });

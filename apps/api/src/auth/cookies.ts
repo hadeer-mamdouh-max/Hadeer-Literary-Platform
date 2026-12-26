@@ -1,6 +1,6 @@
 /**
  * @file apps/api/src/auth/cookies.ts
- * Session, MFA challenge, and CSRF cookie serialization and parsing helpers (Batch C D2 & Phase 6).
+ * Single source of truth for session/MFA lifetimes and cookie serialization helpers.
  */
 
 import type { Response } from 'express';
@@ -9,9 +9,9 @@ export const SESSION_COOKIE_NAME = 'hadeer_session';
 export const MFA_CHALLENGE_COOKIE_NAME = 'hadeer_mfa_challenge';
 export const CSRF_COOKIE_NAME = 'hadeer_csrf';
 
-export const SESSION_IDLE_TIMEOUT_SECONDS = 30 * 60;
-export const SESSION_ABSOLUTE_LIFETIME_SECONDS = 12 * 60 * 60;
-export const MFA_CHALLENGE_LIFETIME_SECONDS = 5 * 60;
+export const SESSION_IDLE_TIMEOUT_SECONDS = 7200; // 2 hours
+export const SESSION_ABSOLUTE_LIFETIME_SECONDS = 43200; // 12 hours
+export const MFA_CHALLENGE_LIFETIME_SECONDS = 300; // 5 minutes
 
 export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
   const result: Record<string, string> = {};
@@ -39,22 +39,17 @@ export function parseCookies(cookieHeader: string | undefined): Record<string, s
   return result;
 }
 
-function isProductionCookieSecure(): boolean {
-  return process.env.NODE_ENV === 'production';
-}
-
 export function setSessionCookies(
   res: Response,
   rawSessionToken: string,
-  rawCsrfToken: string
+  rawCsrfToken: string,
+  secureCookies: boolean
 ): void {
-  const secure = isProductionCookieSecure();
-
   res.cookie(SESSION_COOKIE_NAME, rawSessionToken, {
     httpOnly: true,
     sameSite: 'lax',
     path: '/',
-    secure,
+    secure: secureCookies,
     maxAge: SESSION_ABSOLUTE_LIFETIME_SECONDS * 1000,
   });
 
@@ -62,46 +57,56 @@ export function setSessionCookies(
     httpOnly: false,
     sameSite: 'lax',
     path: '/',
-    secure,
+    secure: secureCookies,
     maxAge: SESSION_ABSOLUTE_LIFETIME_SECONDS * 1000,
   });
 }
 
-export function clearSessionCookieOnly(res: Response): void {
-  const secure = isProductionCookieSecure();
+export function setCsrfRefreshCookie(
+  res: Response,
+  rawCsrfToken: string,
+  secureCookies: boolean
+): void {
+  res.cookie(CSRF_COOKIE_NAME, rawCsrfToken, {
+    httpOnly: false,
+    sameSite: 'lax',
+    path: '/',
+    secure: secureCookies,
+    maxAge: SESSION_ABSOLUTE_LIFETIME_SECONDS * 1000,
+  });
+}
 
+export function clearSessionCookieOnly(res: Response, secureCookies: boolean): void {
   res.clearCookie(SESSION_COOKIE_NAME, {
     httpOnly: true,
     sameSite: 'lax',
     path: '/',
-    secure,
+    secure: secureCookies,
   });
 }
 
-export function clearSessionCookies(res: Response): void {
-  clearSessionCookieOnly(res);
-  const secure = isProductionCookieSecure();
+export function clearSessionCookies(res: Response, secureCookies: boolean): void {
+  clearSessionCookieOnly(res, secureCookies);
 
   res.clearCookie(CSRF_COOKIE_NAME, {
     httpOnly: false,
     sameSite: 'lax',
     path: '/',
-    secure,
+    secure: secureCookies,
   });
 }
 
 export function setMfaChallengeCookies(
   res: Response,
   rawChallengeToken: string,
-  rawCsrfToken: string
+  rawCsrfToken: string,
+  secureCookies: boolean
 ): void {
-  const secure = isProductionCookieSecure();
-
   res.cookie(MFA_CHALLENGE_COOKIE_NAME, rawChallengeToken, {
     httpOnly: true,
     sameSite: 'lax',
     path: '/',
-    secure,
+    secure: secureCookies,
     maxAge: MFA_CHALLENGE_LIFETIME_SECONDS * 1000,
   });
 
@@ -109,18 +114,21 @@ export function setMfaChallengeCookies(
     httpOnly: false,
     sameSite: 'lax',
     path: '/',
-    secure,
+    secure: secureCookies,
     maxAge: MFA_CHALLENGE_LIFETIME_SECONDS * 1000,
   });
 }
 
-export function clearMfaChallengeCookie(res: Response): void {
-  const secure = isProductionCookieSecure();
-
+export function clearMfaChallengeCookie(res: Response, secureCookies: boolean): void {
   res.clearCookie(MFA_CHALLENGE_COOKIE_NAME, {
     httpOnly: true,
     sameSite: 'lax',
     path: '/',
-    secure,
+    secure: secureCookies,
   });
+}
+
+export function clearAllAuthCookies(res: Response, secureCookies: boolean): void {
+  clearSessionCookies(res, secureCookies);
+  clearMfaChallengeCookie(res, secureCookies);
 }

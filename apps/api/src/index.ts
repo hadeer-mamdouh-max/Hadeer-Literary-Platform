@@ -125,6 +125,8 @@ export async function startServer(): Promise<Server> {
     corsOrigin: envConfig.corsOrigin,
     logger,
     totpEncryptionKey: envConfig.totpEncryptionKey,
+    totpEncryptionKeyPrevious: envConfig.totpEncryptionKeyPrevious,
+    secureCookies: envConfig.secureCookies,
     trustProxy: envConfig.trustProxy,
   });
 

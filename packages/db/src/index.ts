@@ -20,4 +20,5 @@ export type {
   AuditVerifyResult,
   QueryExecutor,
 } from './audit.js';
+export * from './maintenance.js';
 export * from './schema/index.js';

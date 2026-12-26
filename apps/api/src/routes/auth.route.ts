@@ -1,28 +1,30 @@
 /**
  * @file apps/api/src/routes/auth.route.ts
- * Thin Express routes for Batch C authentication, MFA, TOTP management, sessions, and logout.
+ * Thin Express routes for Batch C authentication, MFA, TOTP management, sessions, and idempotent logout.
  */
 
 import { Router, type Request, type Response } from 'express';
 import type {
   AuthLoginResponse,
   AuthSessionResponse,
-  AuthStatusResponse,
   AuthTotpEnrollResponse,
   AuthTotpStatusResponse,
 } from '@hadeer/types';
 import {
+  clearAllAuthCookies,
   clearMfaChallengeCookie,
   clearSessionCookieOnly,
-  clearSessionCookies,
   CSRF_COOKIE_NAME,
   MFA_CHALLENGE_COOKIE_NAME,
   parseCookies,
-  SESSION_ABSOLUTE_LIFETIME_SECONDS,
+  setCsrfRefreshCookie,
   setMfaChallengeCookies,
   setSessionCookies,
 } from '../auth/cookies.js';
+import { AppError } from '../errors/app-error.js';
 import { requireAuth, requireMfa, requireRecentReauth } from '../middleware/require-auth.js';
+import type { TotpKeyRing } from '../security/encryption.js';
+import { constantTimeEqualHex, hashOpaqueToken } from '../security/tokens.js';
 import {
   activateTotp,
   disableTotp,
@@ -34,10 +36,13 @@ import {
   verifyMfaLoginChallenge,
   type RequestNetworkMetadata,
 } from '../services/auth.service.js';
-import { constantTimeEqualHex, hashOpaqueToken } from '../security/tokens.js';
-import { getValidated, validateRequest } from '../validation/validate.js';
 import { loginSchema, reauthenticateSchema, totpCodeSchema } from '../validation/auth.schemas.js';
-import { AppError } from '../errors/app-error.js';
+import { getValidated, validateRequest } from '../validation/validate.js';
+
+export interface AuthRouterOptions {
+  readonly getTotpKeyRing: () => TotpKeyRing;
+  readonly secureCookies: boolean;
+}
 
 function extractClientNetworkMetadata(req: Request): RequestNetworkMetadata {
   const rawIp = req.ip || req.socket.remoteAddress || '127.0.0.1';
@@ -61,12 +66,9 @@ function throwRateLimited(res: Response, retryAfterSeconds: number): never {
   );
 }
 
-export function createAuthRouter(totpEncryptionKeyOrResolver: Buffer | (() => Buffer)): Router {
+export function createAuthRouter(options: AuthRouterOptions): Router {
   const router = Router();
-  const resolveTotpKey =
-    typeof totpEncryptionKeyOrResolver === 'function'
-      ? totpEncryptionKeyOrResolver
-      : () => totpEncryptionKeyOrResolver;
+  const { getTotpKeyRing, secureCookies } = options;
 
   router.post(
     '/api/v1/auth/login',
@@ -84,8 +86,8 @@ export function createAuthRouter(totpEncryptionKeyOrResolver: Buffer | (() => Bu
       }
 
       if (result.status === 'MFA_REQUIRED') {
-        clearSessionCookieOnly(res);
-        setMfaChallengeCookies(res, result.rawChallengeToken, result.csrfToken);
+        clearSessionCookieOnly(res, secureCookies);
+        setMfaChallengeCookies(res, result.rawChallengeToken, result.csrfToken, secureCookies);
         res.status(200).json({
           status: 'MFA_REQUIRED',
           expiresAt: result.expiresAt,
@@ -94,8 +96,8 @@ export function createAuthRouter(totpEncryptionKeyOrResolver: Buffer | (() => Bu
         return;
       }
 
-      clearMfaChallengeCookie(res);
-      setSessionCookies(res, result.rawSessionToken, result.csrfToken);
+      clearMfaChallengeCookie(res, secureCookies);
+      setSessionCookies(res, result.rawSessionToken, result.csrfToken, secureCookies);
       res.status(200).json({
         status: 'AUTHENTICATED',
         principal: result.principal,
@@ -117,7 +119,7 @@ export function createAuthRouter(totpEncryptionKeyOrResolver: Buffer | (() => Bu
       const result = await verifyMfaLoginChallenge(
         rawChallenge,
         body.code,
-        resolveTotpKey(),
+        getTotpKeyRing(),
         extractClientNetworkMetadata(req)
       );
 
@@ -125,8 +127,8 @@ export function createAuthRouter(totpEncryptionKeyOrResolver: Buffer | (() => Bu
         throwRateLimited(res, result.retryAfterSeconds);
       }
 
-      clearMfaChallengeCookie(res);
-      setSessionCookies(res, result.rawSessionToken, result.csrfToken);
+      clearMfaChallengeCookie(res, secureCookies);
+      setSessionCookies(res, result.rawSessionToken, result.csrfToken, secureCookies);
       res.status(200).json({
         status: 'AUTHENTICATED',
         principal: result.principal,
@@ -156,13 +158,7 @@ export function createAuthRouter(totpEncryptionKeyOrResolver: Buffer | (() => Bu
 
       if (!existingValid) {
         csrfToken = await refreshSessionCsrfToken(principal.sessionId);
-        res.cookie(CSRF_COOKIE_NAME, csrfToken, {
-          httpOnly: false,
-          sameSite: 'lax',
-          path: '/',
-          secure: process.env.NODE_ENV === 'production',
-          maxAge: SESSION_ABSOLUTE_LIFETIME_SECONDS * 1000,
-        });
+        setCsrfRefreshCookie(res, csrfToken, secureCookies);
       }
 
       res.status(200).json({
@@ -181,7 +177,7 @@ export function createAuthRouter(totpEncryptionKeyOrResolver: Buffer | (() => Bu
     requireRecentReauth,
     async (req: Request, res: Response<AuthTotpEnrollResponse>) => {
       const principal = req.context.principal!;
-      const enrollment = await enrollTotp(principal.userId, resolveTotpKey());
+      const enrollment = await enrollTotp(principal.userId, getTotpKeyRing());
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Pragma', 'no-cache');
       res.status(200).json(enrollment);
@@ -199,8 +195,9 @@ export function createAuthRouter(totpEncryptionKeyOrResolver: Buffer | (() => Bu
 
       const result = await activateTotp(
         principal.userId,
+        principal.sessionId,
         body.code,
-        resolveTotpKey(),
+        getTotpKeyRing(),
         extractClientNetworkMetadata(req)
       );
 
@@ -224,7 +221,7 @@ export function createAuthRouter(totpEncryptionKeyOrResolver: Buffer | (() => Bu
       const result = await disableTotp(
         principal.userId,
         body.code,
-        resolveTotpKey(),
+        getTotpKeyRing(),
         extractClientNetworkMetadata(req)
       );
 
@@ -248,7 +245,7 @@ export function createAuthRouter(totpEncryptionKeyOrResolver: Buffer | (() => Bu
         principal,
         body.password,
         body.code,
-        resolveTotpKey(),
+        getTotpKeyRing(),
         extractClientNetworkMetadata(req)
       );
 
@@ -256,7 +253,7 @@ export function createAuthRouter(totpEncryptionKeyOrResolver: Buffer | (() => Bu
         throwRateLimited(res, result.retryAfterSeconds);
       }
 
-      setSessionCookies(res, result.rawSessionToken, result.csrfToken);
+      setSessionCookies(res, result.rawSessionToken, result.csrfToken, secureCookies);
       res.status(200).json({
         status: 'AUTHENTICATED',
         principal: result.principal,
@@ -267,16 +264,11 @@ export function createAuthRouter(totpEncryptionKeyOrResolver: Buffer | (() => Bu
     }
   );
 
-  router.post(
-    '/api/v1/auth/logout',
-    requireAuth,
-    async (req: Request, res: Response<AuthStatusResponse>) => {
-      const principal = req.context.principal!;
-      await logoutSession(principal, extractClientNetworkMetadata(req));
-      clearSessionCookies(res);
-      res.status(200).json({ status: 'ok' });
-    }
-  );
+  router.post('/api/v1/auth/logout', async (req: Request, res: Response) => {
+    await logoutSession(req.context.principal, extractClientNetworkMetadata(req));
+    clearAllAuthCookies(res, secureCookies);
+    res.status(204).end();
+  });
 
   return router;
 }

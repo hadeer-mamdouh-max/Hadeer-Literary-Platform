@@ -36,6 +36,7 @@ DECLARE
     c_bootstrap_lock_key CONSTANT bigint := -8738887532634531831;
 
     v_owner_email text;
+    v_email text;
     v_user_id uuid;
     v_user_type text;
     v_account_status text;
@@ -53,15 +54,17 @@ BEGIN
             USING ERRCODE = '22023';
     END IF;
 
+    v_email := pg_catalog.lower(pg_catalog.btrim(v_owner_email));
+
     -- Acquire transaction-level advisory lock prior to user/owner resolution so concurrent
     -- bootstrap invocations serialize safely and release on COMMIT/ROLLBACK.
     PERFORM pg_catalog.pg_advisory_xact_lock(c_bootstrap_lock_key);
 
-    -- Look up existing user using literal case-sensitive equality (`users.email` UNIQUE).
+    -- Look up existing user using normalized email equality (`users.email` UNIQUE + chk_users_email_normalized).
     SELECT u.id, u.user_type, u.account_status
       INTO v_user_id, v_user_type, v_account_status
       FROM public.users AS u
-     WHERE u.email = v_owner_email;
+     WHERE u.email = v_email;
 
     -- Reject an existing user unless they are explicitly an ACTIVE STAFF account;
     -- never convert a READER or reactivate a DEACTIVATED/SUSPENDED/PENDING account.
@@ -69,7 +72,7 @@ BEGIN
         IF v_user_type <> 'STAFF' OR v_account_status <> 'ACTIVE' THEN
             RAISE EXCEPTION
                 'Invalid existing user for platform owner bootstrap (email %, user_id %): requires user_type=STAFF and account_status=ACTIVE, found user_type=% and account_status=%',
-                v_owner_email,
+                v_email,
                 v_user_id,
                 v_user_type,
                 v_account_status
@@ -89,7 +92,7 @@ BEGIN
             RAISE EXCEPTION
                 'Platform owner conflict: platform_owner already exists (user_id=%) and no user exists for email %',
                 v_existing_owner_user_id,
-                v_owner_email
+                v_email
                 USING ERRCODE = '23505';
         END IF;
 
@@ -98,15 +101,15 @@ BEGIN
                 'Platform owner conflict: existing platform_owner user_id (%) differs from user_id (%) for email %',
                 v_existing_owner_user_id,
                 v_user_id,
-                v_owner_email
+                v_email
                 USING ERRCODE = '23505';
         END IF;
     END IF;
 
-    -- Insert initial STAFF user only if no user with this exact email exists.
+    -- Insert initial STAFF user only if no user with this exact normalized email exists.
     IF v_user_id IS NULL THEN
         INSERT INTO public.users (email, user_type, account_status, password_hash)
-        VALUES (v_owner_email, 'STAFF', 'ACTIVE', NULL)
+        VALUES (v_email, 'STAFF', 'ACTIVE', NULL)
         RETURNING id INTO v_user_id;
     END IF;
 
