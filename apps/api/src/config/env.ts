@@ -3,20 +3,30 @@
  * Module-relative root `.env` loader and startup environment validation.
  */
 
+import * as crypto from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { dirname, join, parse, resolve } from 'node:path';
 import dotenv from 'dotenv';
 
+export type NodeEnv = 'development' | 'test' | 'production';
+export type ExpressTrustProxySetting = boolean | number | string | string[];
+
 export interface ValidatedBootEnv {
+  readonly nodeEnv: NodeEnv;
+  readonly secureCookies: boolean;
   readonly port: number;
   readonly databaseUrl: string;
   readonly corsOrigin: string;
   readonly totpEncryptionKey: Buffer;
-  readonly trustProxy: boolean;
+  readonly totpEncryptionKeyPrevious?: Buffer;
+  readonly trustProxy: ExpressTrustProxySetting;
 }
 
+const VALID_NODE_ENVS = new Set<NodeEnv>(['development', 'test', 'production']);
 const DEFAULT_PORT = 4000;
 const MAX_PORT = 65535;
+const MAX_TRUST_PROXY_HOPS = 32;
 const DEFAULT_CORS_ORIGIN = 'http://localhost:3000';
 const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const TOTP_KEY_BYTES = 32;
@@ -75,6 +85,31 @@ export function loadEnv(): void {
   }
 }
 
+/**
+ * Verifies the Node.js runtime provides native `crypto.argon2` (Node >=24.7.0).
+ */
+export function assertArgon2Supported(...args: [argon2Fn?: unknown]): void {
+  const argon2Fn = args.length === 0 ? (crypto as unknown as { argon2?: unknown }).argon2 : args[0];
+  if (typeof argon2Fn !== 'function') {
+    throw new Error(
+      'Unsupported Node.js runtime: Node >=24.7.0 with built-in crypto.argon2 is required.'
+    );
+  }
+}
+
+export function validateNodeEnv(rawNodeEnv: string | undefined): NodeEnv {
+  if (rawNodeEnv === undefined || rawNodeEnv.trim().length === 0) {
+    throw new Error('Missing NODE_ENV: must be one of "development", "test", or "production".');
+  }
+
+  const trimmed = rawNodeEnv.trim();
+  if (!VALID_NODE_ENVS.has(trimmed as NodeEnv)) {
+    throw new Error('Invalid NODE_ENV: must be one of "development", "test", or "production".');
+  }
+
+  return trimmed as NodeEnv;
+}
+
 function validatePort(rawPort: string | undefined): number {
   if (rawPort === undefined) {
     return DEFAULT_PORT;
@@ -117,8 +152,11 @@ function validateDatabaseUrl(rawUrl: string | undefined): string {
   return trimmed;
 }
 
-function validateCorsOrigin(rawOrigin: string | undefined): string {
+function validateCorsOrigin(rawOrigin: string | undefined, nodeEnv?: NodeEnv): string {
   if (rawOrigin === undefined) {
+    if (nodeEnv === 'production') {
+      throw new Error('Invalid CORS_ORIGIN: explicit https:// origin is required in production.');
+    }
     return DEFAULT_CORS_ORIGIN;
   }
 
@@ -145,37 +183,113 @@ function validateCorsOrigin(rawOrigin: string | undefined): string {
     );
   }
 
+  if (nodeEnv === 'production' && parsed.protocol !== 'https:') {
+    throw new Error('Invalid CORS_ORIGIN: must use https:// when NODE_ENV is "production".');
+  }
+
   return trimmed;
 }
 
 /**
- * Strictly decodes and validates a 32-byte Base64 `TOTP_ENCRYPTION_KEY` without exposing key material.
+ * Strictly decodes and validates a 32-byte Base64 TOTP key without exposing key material.
  */
-export function parseTotpEncryptionKey(rawKey: string | undefined): Buffer {
+export function parseTotpEncryptionKey(
+  rawKey: string | undefined,
+  envName: string = 'TOTP_ENCRYPTION_KEY'
+): Buffer {
   if (rawKey === undefined || rawKey.trim().length === 0) {
-    throw new Error('Missing TOTP_ENCRYPTION_KEY environment variable.');
+    throw new Error(`Missing ${envName} environment variable.`);
   }
 
   const trimmed = rawKey.trim();
   if (!STRICT_BASE64_RE.test(trimmed)) {
-    throw new Error('Invalid TOTP_ENCRYPTION_KEY: must be valid canonical Base64.');
+    throw new Error(`Invalid ${envName}: must be valid canonical Base64.`);
   }
 
   const decoded = Buffer.from(trimmed, 'base64');
   if (decoded.length !== TOTP_KEY_BYTES || decoded.toString('base64') !== trimmed) {
-    throw new Error(
-      `Invalid TOTP_ENCRYPTION_KEY: decoded key must be exactly ${TOTP_KEY_BYTES} bytes.`
-    );
+    throw new Error(`Invalid ${envName}: decoded key must be exactly ${TOTP_KEY_BYTES} bytes.`);
   }
 
   return decoded;
 }
 
+export function parseOptionalPreviousTotpEncryptionKey(
+  rawKey: string | undefined
+): Buffer | undefined {
+  if (rawKey === undefined) {
+    return undefined;
+  }
+  return parseTotpEncryptionKey(rawKey, 'TOTP_ENCRYPTION_KEY_PREVIOUS');
+}
+
+function isValidIpOrCidr(entry: string): boolean {
+  const slashIndex = entry.indexOf('/');
+  if (slashIndex === -1) {
+    return isIP(entry) !== 0;
+  }
+
+  const ipPart = entry.slice(0, slashIndex);
+  const prefixPart = entry.slice(slashIndex + 1);
+  if (ipPart.length === 0 || !/^\d+$/.test(prefixPart)) {
+    return false;
+  }
+
+  const family = isIP(ipPart);
+  if (family === 0) {
+    return false;
+  }
+
+  const maxPrefix = family === 4 ? 32 : 128;
+  const prefix = Number(prefixPart);
+  return Number.isSafeInteger(prefix) && prefix >= 0 && prefix <= maxPrefix;
+}
+
 /**
- * Resolves Express `trust proxy` configuration safely (defaults strictly to `false`).
+ * Parses Express `trust proxy` configuration strictly:
+ * - undefined or 'false' -> false (safe default)
+ * - non-negative integer '0'..'32' -> numeric hop count
+ * - comma-separated valid IPv4/IPv6 addresses or CIDRs -> string | string[]
+ * Rejects 'true', negatives, floats, empty segments, and malformed entries.
  */
-export function resolveTrustProxy(): boolean {
-  return false;
+export function parseTrustProxy(rawTrustProxy: string | undefined): ExpressTrustProxySetting {
+  if (rawTrustProxy === undefined) {
+    return false;
+  }
+
+  const trimmed = rawTrustProxy.trim();
+  if (trimmed.length === 0 || trimmed === 'true') {
+    throw new Error(
+      'Invalid TRUST_PROXY: must be "false", a non-negative integer hop count, or valid IP/CIDR entries.'
+    );
+  }
+
+  if (trimmed === 'false') {
+    return false;
+  }
+
+  if (/^\d+$/.test(trimmed)) {
+    const hops = Number(trimmed);
+    if (!Number.isSafeInteger(hops) || hops < 0 || hops > MAX_TRUST_PROXY_HOPS) {
+      throw new Error(
+        `Invalid TRUST_PROXY: hop count must be an integer between 0 and ${MAX_TRUST_PROXY_HOPS}.`
+      );
+    }
+    return hops;
+  }
+
+  const segments = trimmed.split(',').map((segment) => segment.trim());
+  if (segments.some((segment) => segment.length === 0 || !isValidIpOrCidr(segment))) {
+    throw new Error(
+      'Invalid TRUST_PROXY: comma-separated entries must be valid IPv4/IPv6 addresses or CIDRs.'
+    );
+  }
+
+  return segments.length === 1 ? segments[0]! : segments;
+}
+
+export function resolveTrustProxy(env: NodeJS.ProcessEnv = process.env): ExpressTrustProxySetting {
+  return parseTrustProxy(env.TRUST_PROXY);
 }
 
 /**
@@ -189,11 +303,19 @@ export function resolveCorsOrigin(env: NodeJS.ProcessEnv = process.env): string 
  * Validates required startup environment configuration without exposing raw values or secrets.
  */
 export function validateBootEnv(env: NodeJS.ProcessEnv = process.env): ValidatedBootEnv {
+  assertArgon2Supported();
+  const nodeEnv = validateNodeEnv(env.NODE_ENV);
+
   return {
+    nodeEnv,
+    secureCookies: nodeEnv === 'production',
     port: validatePort(env.PORT),
     databaseUrl: validateDatabaseUrl(env.DATABASE_URL),
-    corsOrigin: validateCorsOrigin(env.CORS_ORIGIN),
-    totpEncryptionKey: parseTotpEncryptionKey(env.TOTP_ENCRYPTION_KEY),
-    trustProxy: resolveTrustProxy(),
+    corsOrigin: validateCorsOrigin(env.CORS_ORIGIN, nodeEnv),
+    totpEncryptionKey: parseTotpEncryptionKey(env.TOTP_ENCRYPTION_KEY, 'TOTP_ENCRYPTION_KEY'),
+    totpEncryptionKeyPrevious: parseOptionalPreviousTotpEncryptionKey(
+      env.TOTP_ENCRYPTION_KEY_PREVIOUS
+    ),
+    trustProxy: parseTrustProxy(env.TRUST_PROXY),
   };
 }

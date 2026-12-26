@@ -83,6 +83,14 @@ export function createCsrfProtectionMiddleware(allowedOrigin: string): RequestHa
     const hasMfaChallengeCookie = Boolean(cookies[MFA_CHALLENGE_COOKIE_NAME]);
     const isAuthenticated = Boolean(req.context.principal && req.authSession);
 
+    // Idempotent logout: Origin validation above still protects against cross-origin logout CSRF.
+    // When no live session is active (already revoked, expired, or absent), skip session CSRF token
+    // validation so repeated or stale-session logout succeeds idempotently (HTTP 204).
+    if (!isAuthenticated && req.path === '/api/v1/auth/logout') {
+      next();
+      return;
+    }
+
     if (!isAuthenticated && !hasSessionCookie && !hasMfaChallengeCookie) {
       next();
       return;

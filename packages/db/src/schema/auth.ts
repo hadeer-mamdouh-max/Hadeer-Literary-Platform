@@ -75,6 +75,7 @@ export const mfaChallenges = pgTable(
   (table) => [
     check('chk_mfa_challenges_token_hash_hex', sql`token_hash ~ '^[0-9a-f]{64}$'`),
     index('idx_mfa_challenges_user_expires').on(table.userId, table.expiresAt),
+    index('idx_mfa_challenges_expires').on(table.expiresAt),
   ]
 );
 
@@ -111,13 +112,16 @@ export const authRateLimitAttempts = pgTable(
     id: uuid('id').primaryKey().defaultRandom(),
     bucketKey: char('bucket_key', { length: 64 }).notNull(),
     scope: varchar('scope', { length: 20 }).notNull(),
+    attemptKind: varchar('attempt_kind', { length: 16 }).notNull().default('failed'),
     attemptedAt: timestamp('attempted_at', { withTimezone: true }).notNull().defaultNow(),
     expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
   },
   (table) => [
     check('chk_auth_rate_limit_bucket_hex', sql`bucket_key ~ '^[0-9a-f]{64}$'`),
-    check('chk_auth_rate_limit_scope', sql`scope IN ('login', 'totp')`),
+    check('chk_auth_rate_limit_scope', sql`scope IN ('login', 'login_ip', 'totp')`),
+    check('chk_auth_rate_limit_kind', sql`attempt_kind IN ('pending', 'failed')`),
     index('idx_auth_rate_limit_bucket_time').on(table.bucketKey, table.attemptedAt),
+    index('idx_auth_rate_limit_active').on(table.bucketKey, table.scope, table.expiresAt),
     index('idx_auth_rate_limit_expires').on(table.expiresAt),
   ]
 );

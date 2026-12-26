@@ -8,7 +8,6 @@ import type {
   ApiErrorResponse,
   AuthLoginResponse,
   AuthSessionResponse,
-  AuthStatusResponse,
   AuthTotpEnrollResponse,
   AuthTotpStatusResponse,
 } from '@hadeer/types';
@@ -54,6 +53,10 @@ async function requestJson<T>(
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
     cache: 'no-store',
   });
+
+  if (response.status === 204) {
+    return undefined as T;
+  }
 
   const payload = (await response.json().catch(() => null)) as
     (T & Partial<ApiErrorResponse>) | null;
@@ -134,8 +137,8 @@ export function reauthenticateApi(
   });
 }
 
-export function logoutApi(csrfToken: string): Promise<AuthStatusResponse> {
-  return requestJson<AuthStatusResponse>('/api/v1/auth/logout', {
+export function logoutApi(csrfToken: string): Promise<void> {
+  return requestJson<void>('/api/v1/auth/logout', {
     method: 'POST',
     csrfToken,
   });

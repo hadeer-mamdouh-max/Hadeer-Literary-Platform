@@ -8,6 +8,11 @@ import { createHash } from 'node:crypto';
 import type { QueryExecutor } from '@hadeer/db';
 import type { AuditActorType } from '@hadeer/db';
 import type { AuthenticationLevel, PlatformRole } from '@hadeer/types';
+import {
+  MFA_CHALLENGE_LIFETIME_SECONDS,
+  SESSION_ABSOLUTE_LIFETIME_SECONDS,
+  SESSION_IDLE_TIMEOUT_SECONDS,
+} from '../auth/cookies.js';
 
 export interface AuthUserRow {
   id: string;
@@ -196,8 +201,13 @@ export async function createSessionRecord(
     ipAddress: string | null;
     userAgent: string | null;
     isRecentlyReauthenticated?: boolean;
+    idleTimeoutSeconds?: number;
+    absoluteLifetimeSeconds?: number;
   }
 ): Promise<{ id: string; authenticatedAt: Date }> {
+  const idleSeconds = input.idleTimeoutSeconds ?? SESSION_IDLE_TIMEOUT_SECONDS;
+  const absoluteSeconds = input.absoluteLifetimeSeconds ?? SESSION_ABSOLUTE_LIFETIME_SECONDS;
+
   const res = await executor.query<{ id: string; authenticated_at: Date }>(
     `INSERT INTO public.user_sessions (
        user_id,
@@ -221,8 +231,8 @@ export async function createSessionRecord(
        now(),
        CASE WHEN $7::boolean THEN now() ELSE NULL END,
        now(),
-       now() + interval '30 minutes',
-       now() + interval '12 hours',
+       now() + ($8::int * interval '1 second'),
+       now() + ($9::int * interval '1 second'),
        $5::inet,
        $6
      )
@@ -235,6 +245,8 @@ export async function createSessionRecord(
       input.ipAddress,
       input.userAgent,
       Boolean(input.isRecentlyReauthenticated),
+      idleSeconds,
+      absoluteSeconds,
     ]
   );
 
@@ -251,14 +263,15 @@ export async function createSessionRecord(
 
 export async function touchAndLoadActiveSession(
   executor: QueryExecutor,
-  tokenHash: string
+  tokenHash: string,
+  idleTimeoutSeconds: number = SESSION_IDLE_TIMEOUT_SECONDS
 ): Promise<ActiveSessionRow | null> {
   const res = await executor.query<RawSessionRecord>(
     `WITH updated AS (
        UPDATE public.user_sessions
        SET
          last_seen_at = now(),
-         idle_expires_at = LEAST(now() + interval '30 minutes', absolute_expires_at)
+         idle_expires_at = LEAST(now() + ($2::int * interval '1 second'), absolute_expires_at)
        WHERE token_hash = $1
          AND revoked_at IS NULL
          AND idle_expires_at > now()
@@ -298,7 +311,7 @@ export async function touchAndLoadActiveSession(
      FROM updated s
      JOIN public.users u ON u.id = s.user_id
      LIMIT 1`,
-    [tokenHash]
+    [tokenHash, idleTimeoutSeconds]
   );
 
   const row = res.rows[0];
@@ -370,6 +383,36 @@ export async function revokeSessionById(
   return res.rows.length === 1;
 }
 
+export async function revokeOtherActiveUserSessions(
+  executor: QueryExecutor,
+  userId: string,
+  preservedSessionId: string
+): Promise<string[]> {
+  const res = await executor.query<{ id: string }>(
+    `UPDATE public.user_sessions
+     SET revoked_at = now()
+     WHERE user_id = $1
+       AND id <> $2
+       AND revoked_at IS NULL
+     RETURNING id`,
+    [userId, preservedSessionId]
+  );
+  return res.rows.map((row) => row.id);
+}
+
+export async function updateActiveTotpSecretEncrypted(
+  executor: QueryExecutor,
+  userId: string,
+  encryptedSecret: string
+): Promise<void> {
+  await executor.query(
+    `UPDATE public.users
+     SET totp_secret_encrypted = $2, updated_at = now()
+     WHERE id = $1`,
+    [userId, encryptedSecret]
+  );
+}
+
 export async function updateUserLastLoginAt(
   executor: QueryExecutor,
   userId: string
@@ -389,8 +432,10 @@ export async function createMfaChallengeRecord(
     tokenHash: string;
     ipAddress: string | null;
     userAgent: string | null;
+    challengeLifetimeSeconds?: number;
   }
 ): Promise<{ id: string; expiresAt: Date }> {
+  const lifetimeSeconds = input.challengeLifetimeSeconds ?? MFA_CHALLENGE_LIFETIME_SECONDS;
   const res = await executor.query<{ id: string; expires_at: Date }>(
     `INSERT INTO public.mfa_challenges (
        user_id,
@@ -403,12 +448,12 @@ export async function createMfaChallengeRecord(
        $1,
        $2,
        now(),
-       now() + interval '5 minutes',
+       now() + ($5::int * interval '1 second'),
        $3::inet,
        $4
      )
      RETURNING id, expires_at`,
-    [input.userId, input.tokenHash, input.ipAddress, input.userAgent]
+    [input.userId, input.tokenHash, input.ipAddress, input.userAgent, lifetimeSeconds]
   );
 
   const row = res.rows[0];
@@ -609,6 +654,7 @@ export async function disableTotpForUser(executor: QueryExecutor, userId: string
     `UPDATE public.user_totp_state
      SET pending_secret_encrypted = NULL,
          pending_expires_at = NULL,
+         last_verified_step = NULL,
          enabled_at = NULL,
          updated_at = now()
      WHERE user_id = $1`,

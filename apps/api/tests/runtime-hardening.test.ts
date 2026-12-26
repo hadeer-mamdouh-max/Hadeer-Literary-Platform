@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { validateBootEnv } from '../src/config/env.js';
+import { assertArgon2Supported, validateBootEnv } from '../src/config/env.js';
 import { createShutdownHandler, formatSafeError } from '../src/index.js';
 
 const execFileAsync = promisify(execFile);
@@ -63,23 +63,64 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
     }
   });
 
-  it('validates PORT, DATABASE_URL, CORS_ORIGIN, TOTP_ENCRYPTION_KEY, and trustProxy without leaking values', () => {
+  it('validates NODE_ENV, PORT, DATABASE_URL, CORS_ORIGIN, TRUST_PROXY, TOTP keys, and Argon2 support without leaking values', () => {
+    const prevTotpKey = Buffer.alloc(32, 8).toString('base64');
     const valid = validateBootEnv({
+      NODE_ENV: 'production',
       PORT: '4050',
       DATABASE_URL: 'postgresql://app:top-secret-password@127.0.0.1:5432/hadeer',
       CORS_ORIGIN: 'https://hadeer.example.com',
       TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
+      TOTP_ENCRYPTION_KEY_PREVIOUS: prevTotpKey,
+      TRUST_PROXY: '1',
     });
 
+    assert.equal(valid.nodeEnv, 'production');
+    assert.equal(valid.secureCookies, true);
     assert.equal(valid.port, 4050);
     assert.equal(valid.databaseUrl, 'postgresql://app:top-secret-password@127.0.0.1:5432/hadeer');
     assert.equal(valid.corsOrigin, 'https://hadeer.example.com');
     assert.equal(Buffer.compare(valid.totpEncryptionKey, VALID_TOTP_KEY_BUFFER), 0);
-    assert.equal(valid.trustProxy, false);
+    assert.ok(valid.totpEncryptionKeyPrevious);
+    assert.equal(Buffer.compare(valid.totpEncryptionKeyPrevious, Buffer.alloc(32, 8)), 0);
+    assert.equal(valid.trustProxy, 1);
+
+    const testEnv = validateBootEnv({
+      NODE_ENV: 'test',
+      DATABASE_URL: 'postgresql://app:top-secret-password@127.0.0.1:5432/hadeer',
+      TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
+      TRUST_PROXY: '127.0.0.1, 10.0.0.0/8, ::1',
+    });
+    assert.equal(testEnv.secureCookies, false);
+    assert.deepEqual(testEnv.trustProxy, ['127.0.0.1', '10.0.0.0/8', '::1']);
+
+    assert.throws(() => assertArgon2Supported(undefined), /Node >=24\.7\.0.*crypto\.argon2/i);
 
     const invalidCases: Array<{ env: NodeJS.ProcessEnv; forbiddenLeak?: string }> = [
       {
         env: {
+          DATABASE_URL: 'postgresql://app:pw@127.0.0.1:5432/db',
+          TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
+        },
+      },
+      {
+        env: {
+          NODE_ENV: 'staging',
+          DATABASE_URL: 'postgresql://app:pw@127.0.0.1:5432/db',
+          TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
+        },
+      },
+      {
+        env: {
+          NODE_ENV: 'production',
+          DATABASE_URL: 'postgresql://app:pw@127.0.0.1:5432/db',
+          CORS_ORIGIN: 'http://localhost:3000',
+          TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
+        },
+      },
+      {
+        env: {
+          NODE_ENV: 'test',
           PORT: '0',
           DATABASE_URL: 'postgresql://app:pw@127.0.0.1:5432/db',
           TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
@@ -87,6 +128,7 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
       },
       {
         env: {
+          NODE_ENV: 'test',
           PORT: '70000',
           DATABASE_URL: 'postgresql://app:pw@127.0.0.1:5432/db',
           TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
@@ -95,6 +137,7 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
       },
       {
         env: {
+          NODE_ENV: 'test',
           PORT: 'not-a-port',
           DATABASE_URL: 'postgresql://app:pw@127.0.0.1:5432/db',
           TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
@@ -102,10 +145,11 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
         forbiddenLeak: 'not-a-port',
       },
       {
-        env: { PORT: '4000', TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64 },
+        env: { NODE_ENV: 'test', PORT: '4000', TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64 },
       },
       {
         env: {
+          NODE_ENV: 'test',
           PORT: '4000',
           DATABASE_URL: 'mysql://app:secret-mysql@127.0.0.1:3306/db',
           TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
@@ -114,6 +158,7 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
       },
       {
         env: {
+          NODE_ENV: 'test',
           PORT: '4000',
           DATABASE_URL: 'postgresql://app:secret-pg@127.0.0.1:5432/db',
           CORS_ORIGIN: 'ftp://bad-origin.example/path',
@@ -123,6 +168,7 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
       },
       {
         env: {
+          NODE_ENV: 'test',
           PORT: '4000',
           DATABASE_URL: 'postgresql://app:secret-pg@127.0.0.1:5432/db',
           CORS_ORIGIN: 'http://localhost:3000/trailing-path',
@@ -132,12 +178,14 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
       },
       {
         env: {
+          NODE_ENV: 'test',
           PORT: '4000',
           DATABASE_URL: 'postgresql://app:secret-pg@127.0.0.1:5432/db',
         },
       },
       {
         env: {
+          NODE_ENV: 'test',
           PORT: '4000',
           DATABASE_URL: 'postgresql://app:secret-pg@127.0.0.1:5432/db',
           TOTP_ENCRYPTION_KEY: 'not!valid!base64!secret',
@@ -146,19 +194,40 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
       },
       {
         env: {
+          NODE_ENV: 'test',
           PORT: '4000',
           DATABASE_URL: 'postgresql://app:secret-pg@127.0.0.1:5432/db',
-          TOTP_ENCRYPTION_KEY: Buffer.alloc(16, 1).toString('base64'),
+          TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
+          TOTP_ENCRYPTION_KEY_PREVIOUS: Buffer.alloc(16, 4).toString('base64'),
         },
-        forbiddenLeak: Buffer.alloc(16, 1).toString('base64'),
+        forbiddenLeak: Buffer.alloc(16, 4).toString('base64'),
       },
       {
         env: {
+          NODE_ENV: 'test',
           PORT: '4000',
           DATABASE_URL: 'postgresql://app:secret-pg@127.0.0.1:5432/db',
-          TOTP_ENCRYPTION_KEY: Buffer.alloc(33, 2).toString('base64'),
+          TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
+          TRUST_PROXY: 'true',
         },
-        forbiddenLeak: Buffer.alloc(33, 2).toString('base64'),
+      },
+      {
+        env: {
+          NODE_ENV: 'test',
+          PORT: '4000',
+          DATABASE_URL: 'postgresql://app:secret-pg@127.0.0.1:5432/db',
+          TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
+          TRUST_PROXY: '10.0.0.1/33',
+        },
+      },
+      {
+        env: {
+          NODE_ENV: 'test',
+          PORT: '4000',
+          DATABASE_URL: 'postgresql://app:secret-pg@127.0.0.1:5432/db',
+          TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
+          TRUST_PROXY: '127.0.0.1,',
+        },
       },
     ];
 
@@ -178,16 +247,54 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
 
   it('exits with code 1 when started with missing or invalid environment variables', async () => {
     const cleanEnv = { ...process.env };
+    delete cleanEnv.NODE_ENV;
     delete cleanEnv.DATABASE_URL;
     delete cleanEnv.PORT;
     delete cleanEnv.CORS_ORIGIN;
     delete cleanEnv.TOTP_ENCRYPTION_KEY;
+    delete cleanEnv.TOTP_ENCRYPTION_KEY_PREVIOUS;
+    delete cleanEnv.TRUST_PROXY;
 
     await assert.rejects(
       execFileAsync(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
         cwd: API_DIR,
         env: {
           ...cleanEnv,
+          NODE_ENV: 'production',
+          CORS_ORIGIN: 'http://localhost:3000',
+          DATABASE_URL: 'postgresql://app:placeholder@127.0.0.1:5432/hadeer_test',
+          TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
+        },
+      }),
+      (err: unknown) => {
+        const execErr = err as { code?: number; stderr?: string; stdout?: string };
+        assert.equal(execErr.code, 1);
+        return true;
+      }
+    );
+
+    await assert.rejects(
+      execFileAsync(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
+        cwd: API_DIR,
+        env: {
+          ...cleanEnv,
+          DATABASE_URL: 'postgresql://app:placeholder@127.0.0.1:5432/hadeer_test',
+          TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
+        },
+      }),
+      (err: unknown) => {
+        const execErr = err as { code?: number };
+        assert.equal(execErr.code, 1);
+        return true;
+      }
+    );
+
+    await assert.rejects(
+      execFileAsync(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
+        cwd: API_DIR,
+        env: {
+          ...cleanEnv,
+          NODE_ENV: 'test',
           DATABASE_URL: 'mysql://app:never-leak-this-secret@127.0.0.1:3306/db',
           TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
         },
@@ -207,6 +314,7 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
         cwd: API_DIR,
         env: {
           ...cleanEnv,
+          NODE_ENV: 'test',
           DATABASE_URL: 'postgresql://app:placeholder@127.0.0.1:5432/hadeer_test',
           TOTP_ENCRYPTION_KEY: invalidShortKey,
         },
@@ -233,6 +341,7 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
     writeFileSync(
       join(fakeRepoRoot, '.env'),
       [
+        'NODE_ENV=test',
         'PORT=4999',
         'DATABASE_URL=postgresql://app:placeholder@127.0.0.1:5432/hadeer_test',
         'CORS_ORIGIN=http://localhost:3000',
@@ -250,10 +359,13 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
     symlinkSync(join(REPO_ROOT, 'packages'), join(fakeRepoRoot, 'packages'), junctionType);
 
     const childEnv = { ...process.env };
+    delete childEnv.NODE_ENV;
     delete childEnv.PORT;
     delete childEnv.DATABASE_URL;
     delete childEnv.CORS_ORIGIN;
     delete childEnv.TOTP_ENCRYPTION_KEY;
+    delete childEnv.TOTP_ENCRYPTION_KEY_PREVIOUS;
+    delete childEnv.TRUST_PROXY;
 
     const child = spawn(
       process.execPath,

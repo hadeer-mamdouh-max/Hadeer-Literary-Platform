@@ -13,6 +13,7 @@ import {
   formatOccurredAtUtcMicros,
   verifyAuditLedgerInternal,
 } from '../src/audit.js';
+import { purgeExpiredAuthRecords } from '../src/maintenance.js';
 import { VECTOR_GENESIS_ARABIC_EMPTY_UA, VECTOR_SECOND_UUID_INET } from './audit-test-vector.js';
 import {
   DEFAULT_CLUSTER_ROLES as CLUSTER_ROLES,
@@ -875,6 +876,102 @@ describe.skipIf(!ADMIN_URL)(
         code: '42501',
       });
       await expect(appPool.query('TRUNCATE TABLE public.platform_owner')).rejects.toMatchObject({
+        code: '42501',
+      });
+    });
+
+    it('executes purge_expired_auth_records() idempotently (FIX 11) while keeping direct DELETE blocked (42501)', async () => {
+      const userId = randomUUID();
+      await appPool.query(
+        `INSERT INTO public.users (id, email, user_type, account_status)
+         VALUES ($1, $2, 'READER', 'ACTIVE')`,
+        [userId, `purge-${userId}@example.com`]
+      );
+
+      // Active session (retained), expired session (purged), old revoked >24h (purged), recent revoked <24h (retained)
+      const activeSessionId = randomUUID();
+      const expiredSessionId = randomUUID();
+      const oldRevokedSessionId = randomUUID();
+      const recentRevokedSessionId = randomUUID();
+      const zeroHex = '0'.repeat(64);
+      await appPool.query(
+        `INSERT INTO public.user_sessions (id, user_id, token_hash, csrf_token_hash, authentication_level, idle_expires_at, absolute_expires_at, revoked_at)
+         VALUES
+           ($1, $5, $6, $6, 'password', now() + interval '1 hour', now() + interval '10 hours', NULL),
+           ($2, $5, $7, $6, 'password', now() - interval '5 minutes', now() + interval '10 hours', NULL),
+           ($3, $5, $8, $6, 'password', now() + interval '1 hour', now() + interval '10 hours', now() - interval '25 hours'),
+           ($4, $5, $9, $6, 'password', now() + interval '1 hour', now() + interval '10 hours', now() - interval '1 hour')`,
+        [
+          activeSessionId,
+          expiredSessionId,
+          oldRevokedSessionId,
+          recentRevokedSessionId,
+          userId,
+          zeroHex,
+          '1'.repeat(64),
+          '2'.repeat(64),
+          '3'.repeat(64),
+        ]
+      );
+
+      // Active challenge (retained), expired challenge (purged), consumed challenge (purged)
+      const activeChallengeId = randomUUID();
+      await appPool.query(
+        `INSERT INTO public.mfa_challenges (id, user_id, token_hash, expires_at, consumed_at)
+         VALUES
+           ($1, $4, $5, now() + interval '4 minutes', NULL),
+           ($2, $4, $6, now() - interval '1 minute', NULL),
+           ($3, $4, $7, now() + interval '4 minutes', now() - interval '10 seconds')`,
+        [
+          activeChallengeId,
+          randomUUID(),
+          randomUUID(),
+          userId,
+          '4'.repeat(64),
+          '5'.repeat(64),
+          '6'.repeat(64),
+        ]
+      );
+
+      // Active rate limit (retained) + expired rate limit (purged)
+      await appPool.query(
+        `INSERT INTO public.auth_rate_limit_attempts (bucket_key, scope, attempt_kind, attempted_at, expires_at)
+         VALUES
+           ($1, 'login', 'failed', now(), now() + interval '10 minutes'),
+           ($2, 'login_ip', 'pending', now() - interval '2 minutes', now() - interval '1 minute')`,
+        ['7'.repeat(64), '8'.repeat(64)]
+      );
+
+      const firstPurge = await purgeExpiredAuthRecords(appPool);
+      expect(firstPurge.deletedSessions).toBeGreaterThanOrEqual(2);
+      expect(firstPurge.deletedMfaChallenges).toBeGreaterThanOrEqual(2);
+      expect(firstPurge.deletedRateLimitAttempts).toBeGreaterThanOrEqual(1);
+
+      const secondPurge = await purgeExpiredAuthRecords(appPool);
+      expect(secondPurge).toEqual({
+        deletedSessions: 0,
+        deletedMfaChallenges: 0,
+        deletedRateLimitAttempts: 0,
+      });
+
+      const remainingSessions = await appPool.query<{ id: string }>(
+        'SELECT id FROM public.user_sessions WHERE user_id = $1 ORDER BY id',
+        [userId]
+      );
+      expect(remainingSessions.rows.map((r) => r.id).sort()).toEqual(
+        [activeSessionId, recentRevokedSessionId].sort()
+      );
+
+      const remainingChallenges = await appPool.query<{ id: string }>(
+        'SELECT id FROM public.mfa_challenges WHERE user_id = $1',
+        [userId]
+      );
+      expect(remainingChallenges.rows.map((r) => r.id)).toEqual([activeChallengeId]);
+
+      await expect(appPool.query('DELETE FROM public.user_sessions')).rejects.toMatchObject({
+        code: '42501',
+      });
+      await expect(appPool.query('DELETE FROM public.mfa_challenges')).rejects.toMatchObject({
         code: '42501',
       });
     });

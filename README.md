@@ -51,9 +51,20 @@ cp .env.example .env
 
 Key environment variables:
 
+- `NODE_ENV`: Runtime mode (`development`, `test`, or `production`; required at API boot)
 - `PORT`: API server port (default: `4000`)
-- `CORS_ORIGIN`: Allowed frontend origin for CORS policies (default: `http://localhost:3000`)
+- `CORS_ORIGIN`: Exact allowed frontend origin (`http://localhost:3000` locally; **must use `https://` when `NODE_ENV=production`**)
+- `TRUST_PROXY`: Express `trust proxy` configuration (`false` by default, non-negative integer hop count such as `1`, or comma-separated IP/CIDR entries; `'true'` is rejected and production deployments must match their actual reverse-proxy topology)
+- `DATABASE_URL`: PostgreSQL 16+ connection string using the least-privilege `app` runtime role
+- `TOTP_ENCRYPTION_KEY`: Required 32-byte canonical Base64 AES-256-GCM encryption key for TOTP secrets
+- `TOTP_ENCRYPTION_KEY_PREVIOUS`: Optional previous 32-byte canonical Base64 key used during key rotation (auto-re-encrypts secrets under `TOTP_ENCRYPTION_KEY` upon successful verification)
 - `NEXT_PUBLIC_API_URL`: Backend API URL consumed by the web application
+
+Generate `TOTP_ENCRYPTION_KEY` (and `TOTP_ENCRYPTION_KEY_PREVIOUS` when rotating) with:
+
+```bash
+openssl rand -base64 32
+```
 
 ---
 

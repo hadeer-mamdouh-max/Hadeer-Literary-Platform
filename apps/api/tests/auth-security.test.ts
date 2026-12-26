@@ -1,29 +1,33 @@
 import { after, afterEach, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { Writable } from 'node:stream';
+import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
+import { Writable } from 'node:stream';
 import express, { type Request, type Response } from 'express';
 import { closeDb, getPool } from '@hadeer/db';
 import { AUTH_AUDIT_EVENTS, PLATFORM_OWNER_CAPABILITIES, ROLE_CAPABILITIES } from '@hadeer/types';
 import { createApp } from '../src/app.js';
+import { resolveCapabilitiesForRoles } from '../src/auth/capabilities.js';
 import {
+  CSRF_COOKIE_NAME,
   MFA_CHALLENGE_COOKIE_NAME,
   SESSION_COOKIE_NAME,
-  CSRF_COOKIE_NAME,
 } from '../src/auth/cookies.js';
 import { createLogger } from '../src/logger.js';
 import { issueCsrfToken } from '../src/middleware/csrf.js';
-import { requireAuth, requireCapability, requireMfa } from '../src/middleware/require-auth.js';
-import { createRequestLoggerMiddleware } from '../src/middleware/request-logger.js';
 import { errorHandler } from '../src/middleware/error-handler.js';
 import { requestContextMiddleware } from '../src/middleware/request-context.js';
+import { requireAuth, requireCapability, requireMfa } from '../src/middleware/require-auth.js';
 import type { ActiveSessionRow } from '../src/repositories/auth.repository.js';
 import { encryptTotpSecret } from '../src/security/encryption.js';
-import { hashPassword } from '../src/security/password.js';
+import { hashPassword, passwordVerifier } from '../src/security/password.js';
+import { executeReservedRateLimitedWork } from '../src/security/rate-limit.js';
 import { hashOpaqueToken } from '../src/security/tokens.js';
 import { generateTotpCode } from '../src/security/totp.js';
 
 const TEST_TOTP_KEY = Buffer.alloc(32, 0x33);
+const TEST_PREVIOUS_KEY = Buffer.alloc(32, 0x11);
+const TEST_WRONG_KEY = Buffer.alloc(32, 0x99);
 const TEST_DATABASE_URL = 'postgresql://app:placeholder@127.0.0.1:5432/hadeer_test';
 
 async function withServer(
@@ -54,7 +58,7 @@ function buildMockAuditRow(values?: unknown[]) {
     action: (values?.[2] as string | undefined) ?? AUTH_AUDIT_EVENTS.LOGIN_FAILED,
     entity_type: (values?.[3] as string | undefined) ?? 'user',
     entity_id: (values?.[4] as string | undefined) ?? 'unknown',
-    payload_snapshot: {},
+    payload_snapshot: JSON.parse(String(values?.[5] ?? '{}')) as Record<string, unknown>,
     ip_address: (values?.[6] as string | null | undefined) ?? null,
     user_agent: (values?.[7] as string | null | undefined) ?? null,
     previous_hash: '0'.repeat(64),
@@ -71,8 +75,8 @@ function buildActiveSession(overrides?: Partial<ActiveSessionRow>): ActiveSessio
     authenticationLevel: 'password',
     authenticatedAt: new Date('2026-01-01T00:00:00.000Z'),
     reauthenticatedAt: null,
-    idleExpiresAt: new Date(Date.now() + 30 * 60 * 1000),
-    absoluteExpiresAt: new Date(Date.now() + 12 * 60 * 60 * 1000),
+    idleExpiresAt: new Date(Date.now() + 7200 * 1000),
+    absoluteExpiresAt: new Date(Date.now() + 43200 * 1000),
     userType: 'STAFF',
     accountStatus: 'ACTIVE',
     personId: '33333333-3333-4333-8333-333333333333',
@@ -83,7 +87,74 @@ function buildActiveSession(overrides?: Partial<ActiveSessionRow>): ActiveSessio
   };
 }
 
-describe('Batch C Auth Security Controls, Middleware, CSRF & Audit Transaction Boundary', () => {
+interface InMemoryRateLimitRow {
+  id: string;
+  bucketKey: string;
+  scope: string;
+  attemptKind: 'pending' | 'failed';
+  expiresAt: Date;
+}
+
+function createInMemoryRateLimitState() {
+  const rows: InMemoryRateLimitRow[] = [];
+
+  function handleRateLimitSql(
+    sql: string,
+    values?: unknown[]
+  ): { rows: Record<string, unknown>[] } | null {
+    if (sql.includes('UPDATE public.auth_rate_limit_attempts')) {
+      throw new Error(
+        'Forbidden UPDATE on auth_rate_limit_attempts (FIX 1 requires SELECT/INSERT/DELETE only)'
+      );
+    }
+    if (sql.includes('DELETE FROM public.auth_rate_limit_attempts')) {
+      const ids = Array.isArray(values?.[0]) ? new Set(values[0] as string[]) : new Set<string>();
+      for (let i = rows.length - 1; i >= 0; i -= 1) {
+        if (ids.has(rows[i]!.id) && rows[i]!.attemptKind === 'pending') {
+          rows.splice(i, 1);
+        }
+      }
+      return { rows: [] };
+    }
+    if (sql.includes('INSERT INTO public.auth_rate_limit_attempts')) {
+      const bucketKey = String(values?.[0] ?? '');
+      const scope = String(values?.[1] ?? '');
+      const ttlSeconds = Number(values?.[2] ?? 60);
+      const attemptKind = sql.includes("'pending'") ? 'pending' : 'failed';
+      const id = randomUUID();
+      rows.push({
+        id,
+        bucketKey,
+        scope,
+        attemptKind,
+        expiresAt: new Date(Date.now() + ttlSeconds * 1000),
+      });
+      return { rows: [{ id }] };
+    }
+    if (sql.includes('FROM public.auth_rate_limit_attempts')) {
+      const bucketKey = String(values?.[0] ?? '');
+      const scope = String(values?.[1] ?? '');
+      const nowMs = Date.now();
+      const matching = rows.filter(
+        (r) => r.bucketKey === bucketKey && r.scope === scope && r.expiresAt.getTime() > nowMs
+      );
+      const minExpiresAt = matching.reduce<number>(
+        (min, r) => (r.expiresAt.getTime() < min ? r.expiresAt.getTime() : min),
+        Number.POSITIVE_INFINITY
+      );
+      const retryAfterSeconds =
+        matching.length > 0 ? Math.max(1, Math.ceil((minExpiresAt - nowMs) / 1000)) : null;
+      return {
+        rows: [{ attempt_count: matching.length, retry_after_seconds: retryAfterSeconds }],
+      };
+    }
+    return null;
+  }
+
+  return { rows, handleRateLimitSql };
+}
+
+describe('Batch C Auth Security Controls, Hardening Fixes (1-12) & T1-T8 Tests', () => {
   const originalDatabaseUrl = process.env.DATABASE_URL;
   process.env.DATABASE_URL = TEST_DATABASE_URL;
   const pool = getPool(TEST_DATABASE_URL);
@@ -101,15 +172,15 @@ describe('Batch C Auth Security Controls, Middleware, CSRF & Audit Transaction B
     }
   });
 
-  it('enforces requireAuth, requireMfa, and requireCapability authorization guards on RequestContext', async () => {
+  it('T5 & T7: rejects revoked/invalid sessions with 401 and insufficient capabilities with 403 FORBIDDEN', async () => {
     const csrf = issueCsrfToken(60_000);
-    const passwordSession = buildActiveSession({
+    const editorSession = buildActiveSession({
       csrfTokenHash: csrf.tokenHash,
-      authenticationLevel: 'password',
-      roles: ['PROOFREADER'],
+      authenticationLevel: 'mfa',
+      roles: ['EDITOR'],
       isPlatformOwner: false,
     });
-    const mfaOwnerSession = buildActiveSession({
+    const ownerSession = buildActiveSession({
       csrfTokenHash: csrf.tokenHash,
       authenticationLevel: 'mfa',
       roles: [],
@@ -120,26 +191,26 @@ describe('Batch C Auth Security Controls, Middleware, CSRF & Audit Transaction B
     app.use(requestContextMiddleware);
     app.use((req, _res, next) => {
       const mode = req.headers['x-test-session'];
-      if (mode === 'password-proofreader') {
+      if (mode === 'editor') {
         req.context = {
           principal: {
-            userId: passwordSession.userId,
-            sessionId: passwordSession.sessionId,
-            roles: passwordSession.roles,
-            personId: passwordSession.personId,
-            authenticatedAt: passwordSession.authenticatedAt.toISOString(),
-            authenticationLevel: 'password',
+            userId: editorSession.userId,
+            sessionId: editorSession.sessionId,
+            roles: editorSession.roles,
+            personId: editorSession.personId,
+            authenticatedAt: editorSession.authenticatedAt.toISOString(),
+            authenticationLevel: 'mfa',
           },
-          capabilities: ROLE_CAPABILITIES.PROOFREADER,
+          capabilities: resolveCapabilitiesForRoles(editorSession.roles, false),
         };
-      } else if (mode === 'mfa-owner') {
+      } else if (mode === 'owner') {
         req.context = {
           principal: {
-            userId: mfaOwnerSession.userId,
-            sessionId: mfaOwnerSession.sessionId,
-            roles: mfaOwnerSession.roles,
-            personId: mfaOwnerSession.personId,
-            authenticatedAt: mfaOwnerSession.authenticatedAt.toISOString(),
+            userId: ownerSession.userId,
+            sessionId: ownerSession.sessionId,
+            roles: ownerSession.roles,
+            personId: ownerSession.personId,
+            authenticatedAt: ownerSession.authenticatedAt.toISOString(),
             authenticationLevel: 'mfa',
           },
           capabilities: PLATFORM_OWNER_CAPABILITIES,
@@ -155,7 +226,7 @@ describe('Batch C Auth Security Controls, Middleware, CSRF & Audit Transaction B
       res.status(200).json({ ok: true });
     });
     app.get(
-      '/audit-verify',
+      '/audit-ledger',
       requireCapability('audit:view_ledger', { requireMfa: true }),
       (_req: Request, res: Response) => {
         res.status(200).json({ ok: true });
@@ -167,197 +238,80 @@ describe('Batch C Auth Security Controls, Middleware, CSRF & Audit Transaction B
       const unauth = await fetch(`${baseUrl}/protected`);
       assert.equal(unauth.status, 401);
 
-      const passOk = await fetch(`${baseUrl}/protected`, {
-        headers: { 'x-test-session': 'password-proofreader' },
+      // T7: EDITOR lacks 'audit:view_ledger' -> 403 FORBIDDEN
+      const forbidden = await fetch(`${baseUrl}/audit-ledger`, {
+        headers: { 'x-test-session': 'editor' },
       });
-      assert.equal(passOk.status, 200);
-
-      const mfaBlocked = await fetch(`${baseUrl}/mfa-only`, {
-        headers: { 'x-test-session': 'password-proofreader' },
-      });
-      assert.equal(mfaBlocked.status, 403);
+      assert.equal(forbidden.status, 403);
       assert.equal(
-        ((await mfaBlocked.json()) as { error: { code: string } }).error.code,
-        'MFA_REQUIRED'
+        ((await forbidden.json()) as { error: { code: string } }).error.code,
+        'FORBIDDEN'
       );
 
-      const ownerAllowed = await fetch(`${baseUrl}/audit-verify`, {
-        headers: { 'x-test-session': 'mfa-owner' },
+      // Platform Owner holds all capabilities unconditionally
+      const ownerOk = await fetch(`${baseUrl}/audit-ledger`, {
+        headers: { 'x-test-session': 'owner' },
       });
-      assert.equal(ownerAllowed.status, 200);
-    });
-  });
-
-  it('enforces CSRF Origin check, missing/invalid/expired tokens, and returns 200 on valid logout', async () => {
-    const validCsrf = issueCsrfToken(60_000);
-    const expiredCsrfRaw = `${'a'.repeat(64)}.${Date.now() - 10_000}`;
-    const expiredCsrfHash = hashOpaqueToken(expiredCsrfRaw);
-
-    const activeSession = buildActiveSession({
-      csrfTokenHash: validCsrf.tokenHash,
-    });
-    const expiredSession = buildActiveSession({
-      csrfTokenHash: expiredCsrfHash,
+      assert.equal(ownerOk.status, 200);
     });
 
-    const recordedSql: string[] = [];
-    mock.method(pool, 'connect', async () => {
-      return {
-        async query(sql: string, values?: unknown[]) {
-          recordedSql.push(sql);
-          if (sql.includes('UPDATE public.user_sessions')) {
-            return { rows: [{ id: activeSession.sessionId }] };
-          }
-          if (sql.includes('FROM public.users')) {
-            return {
-              rows: [
-                {
-                  id: activeSession.userId,
-                  email: 'staff@hadeer.example',
-                  password_hash: null,
-                  user_type: activeSession.userType,
-                  account_status: activeSession.accountStatus,
-                  person_id: activeSession.personId,
-                  roles: activeSession.roles,
-                  is_platform_owner: activeSession.isPlatformOwner,
-                  totp_secret_encrypted: null,
-                },
-              ],
-            };
-          }
-          if (sql.includes('public.audit_append')) {
-            return { rows: [buildMockAuditRow(values)] };
-          }
-          return { rows: [] };
-        },
-        release() {},
-      };
-    });
-
-    const app = createApp({
+    // T5: Real createApp sessionLoader rejects revoked session (loader returns null) with 401
+    const fullApp = createApp({
       corsOrigin: 'http://localhost:3000',
       totpEncryptionKey: TEST_TOTP_KEY,
-      sessionLoader: async (tokenHash) => {
-        if (tokenHash === hashOpaqueToken('valid-session-token')) {
-          return activeSession;
-        }
-        if (tokenHash === hashOpaqueToken('expired-csrf-session-token')) {
-          return expiredSession;
-        }
-        return null;
-      },
+      sessionLoader: async () => null,
+    });
+    await withServer(fullApp, async (baseUrl) => {
+      const revokedSessionRes = await fetch(`${baseUrl}/api/v1/auth/session`, {
+        headers: {
+          cookie: `${SESSION_COOKIE_NAME}=revoked-session-token`,
+        },
+      });
+      assert.equal(revokedSessionRes.status, 401);
     });
 
-    await withServer(app, async (baseUrl) => {
-      // Missing X-CSRF-Token when session cookie is sent -> 403 CSRF_MISSING
-      const missingCsrf = await fetch(`${baseUrl}/api/v1/auth/logout`, {
-        method: 'POST',
-        headers: {
-          cookie: `${SESSION_COOKIE_NAME}=valid-session-token; ${CSRF_COOKIE_NAME}=${validCsrf.rawToken}`,
-          origin: 'http://localhost:3000',
-        },
-      });
-      assert.equal(missingCsrf.status, 403);
-      assert.equal(
-        ((await missingCsrf.json()) as { error: { code: string } }).error.code,
-        'CSRF_MISSING'
-      );
-
-      // Mismatched Origin -> 403 CSRF_INVALID
-      const badOrigin = await fetch(`${baseUrl}/api/v1/auth/logout`, {
-        method: 'POST',
-        headers: {
-          cookie: `${SESSION_COOKIE_NAME}=valid-session-token; ${CSRF_COOKIE_NAME}=${validCsrf.rawToken}`,
-          origin: 'https://evil.example',
-          'x-csrf-token': validCsrf.rawToken,
-        },
-      });
-      assert.equal(badOrigin.status, 403);
-      assert.equal(
-        ((await badOrigin.json()) as { error: { code: string } }).error.code,
-        'CSRF_INVALID'
-      );
-
-      // Tampered header token -> 403 CSRF_INVALID
-      const invalidToken = await fetch(`${baseUrl}/api/v1/auth/logout`, {
-        method: 'POST',
-        headers: {
-          cookie: `${SESSION_COOKIE_NAME}=valid-session-token; ${CSRF_COOKIE_NAME}=${validCsrf.rawToken}`,
-          origin: 'http://localhost:3000',
-          'x-csrf-token': `${'f'.repeat(64)}.${Date.now() + 60_000}`,
-        },
-      });
-      assert.equal(invalidToken.status, 403);
-      assert.equal(
-        ((await invalidToken.json()) as { error: { code: string } }).error.code,
-        'CSRF_INVALID'
-      );
-
-      // Expired embedded timestamp -> 403 CSRF_EXPIRED
-      const expiredToken = await fetch(`${baseUrl}/api/v1/auth/logout`, {
-        method: 'POST',
-        headers: {
-          cookie: `${SESSION_COOKIE_NAME}=expired-csrf-session-token; ${CSRF_COOKIE_NAME}=${expiredCsrfRaw}`,
-          origin: 'http://localhost:3000',
-          'x-csrf-token': expiredCsrfRaw,
-        },
-      });
-      assert.equal(expiredToken.status, 403);
-      assert.equal(
-        ((await expiredToken.json()) as { error: { code: string } }).error.code,
-        'CSRF_EXPIRED'
-      );
-
-      // Valid session + matching Origin + CSRF header/cookie -> 200 ok & revokes session + emits auth.session.revoked
-      const validLogout = await fetch(`${baseUrl}/api/v1/auth/logout`, {
-        method: 'POST',
-        headers: {
-          cookie: `${SESSION_COOKIE_NAME}=valid-session-token; ${CSRF_COOKIE_NAME}=${validCsrf.rawToken}`,
-          origin: 'http://localhost:3000',
-          'x-csrf-token': validCsrf.rawToken,
-        },
-      });
-      assert.equal(validLogout.status, 200);
-      assert.deepEqual(await validLogout.json(), { status: 'ok' });
-      assert.ok(recordedSql.some((sql) => sql.includes('UPDATE public.user_sessions')));
-      assert.ok(recordedSql.some((sql) => sql.includes('public.audit_append')));
-    });
+    assert.deepEqual(
+      resolveCapabilitiesForRoles(['PROOFREADER'], false),
+      ROLE_CAPABILITIES.PROOFREADER
+    );
   });
 
-  it('commits failed login attempt + audit event before HTTP 401 and ignores spoofed X-Forwarded-For when trustProxy=false', async () => {
-    const loggedQueries: Array<{ sql: string; values?: unknown[] }> = [];
-    const passwordHash = await hashPassword('RightPassword123!');
+  it('FIX 1 & T1: holds zero DB connections during Argon2, executes dummy Argon2 on unknown accounts, and enforces IP limit 25 across 30 concurrent emails', async () => {
+    const rateState = createInMemoryRateLimitState();
+    let activeCheckouts = 0;
+    const argon2CheckoutsObserved: number[] = [];
+
+    const dummySpy = mock.method(passwordVerifier, 'runDummyPasswordVerification', async () => {
+      argon2CheckoutsObserved.push(activeCheckouts);
+    });
+    const verifySpy = mock.method(passwordVerifier, 'verifyPassword', async () => {
+      argon2CheckoutsObserved.push(activeCheckouts);
+      return false;
+    });
+
+    mock.method(pool, 'query', async (sql: string, values?: unknown[]) => {
+      const handled = rateState.handleRateLimitSql(sql, values);
+      if (handled) return handled;
+      return { rows: [] };
+    });
 
     mock.method(pool, 'connect', async () => {
+      activeCheckouts += 1;
       return {
         async query(sql: string, values?: unknown[]) {
-          loggedQueries.push({ sql, values });
-          if (sql.includes('FROM public.auth_rate_limit_attempts')) {
-            return { rows: [{ attempt_count: 1, retry_after_seconds: 850 }] };
-          }
+          const handled = rateState.handleRateLimitSql(sql, values);
+          if (handled) return handled;
           if (sql.includes('FROM public.users')) {
-            return {
-              rows: [
-                {
-                  id: '22222222-2222-4222-8222-222222222222',
-                  email: 'staff@hadeer.example',
-                  password_hash: passwordHash,
-                  user_type: 'STAFF',
-                  account_status: 'ACTIVE',
-                  person_id: '33333333-3333-4333-8333-333333333333',
-                  roles: ['EDITOR'],
-                  is_platform_owner: false,
-                  totp_secret_encrypted: null,
-                },
-              ],
-            };
+            return { rows: [] };
           }
           if (sql.includes('public.audit_append')) {
             return { rows: [buildMockAuditRow(values)] };
           }
           return { rows: [] };
         },
-        release() {},
+        release() {
+          activeCheckouts -= 1;
+        },
       };
     });
 
@@ -368,190 +322,138 @@ describe('Batch C Auth Security Controls, Middleware, CSRF & Audit Transaction B
     });
 
     await withServer(app, async (baseUrl) => {
-      const res = await fetch(`${baseUrl}/api/v1/auth/login`, {
+      // T1: Single unknown email triggers runDummyPasswordVerification deterministically
+      const unknownRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
         method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          origin: 'http://localhost:3000',
-          'x-forwarded-for': '203.0.113.99',
-        },
-        body: JSON.stringify({
-          email: '  STAFF@Hadeer.Example ',
-          password: 'WrongPassword!',
-        }),
+        headers: { 'content-type': 'application/json', origin: 'http://localhost:3000' },
+        body: JSON.stringify({ email: 'unknown@example.com', password: 'WrongPassword!' }),
       });
+      assert.equal(unknownRes.status, 401);
+      assert.equal(dummySpy.mock.callCount(), 1);
+      assert.equal(verifySpy.mock.callCount(), 0);
+      assert.deepEqual(argon2CheckoutsObserved, [0]);
 
-      assert.equal(res.status, 401);
-      const body = (await res.json()) as { error: { code: string } };
-      assert.equal(body.error.code, 'AUTHENTICATION_FAILED');
+      // Clear state and run 30 logins from same IP across 30 distinct emails:
+      // 25 allowed to hit Argon2 -> 5 rejected with 429 RATE_LIMITED
+      rateState.rows.length = 0;
+      const results: globalThis.Response[] = [];
+      for (let i = 0; i < 30; i += 1) {
+        results.push(
+          await fetch(`${baseUrl}/api/v1/auth/login`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', origin: 'http://localhost:3000' },
+            body: JSON.stringify({
+              email: `attacker-${i}@example.com`,
+              password: 'WrongPassword!',
+            }),
+          })
+        );
+      }
 
-      // Transaction must acquire advisory lock, insert attempt, append auth.login.failed, and COMMIT (not ROLLBACK)
-      const sqlStatements = loggedQueries.map((q) => q.sql.trim());
-      assert.ok(sqlStatements.includes('BEGIN'));
-      assert.ok(sqlStatements.some((s) => s.includes('pg_advisory_xact_lock')));
-      assert.ok(
-        sqlStatements.some((s) => s.includes('INSERT INTO public.auth_rate_limit_attempts'))
+      const statusCounts = results.reduce<Record<number, number>>((acc, r) => {
+        acc[r.status] = (acc[r.status] ?? 0) + 1;
+        return acc;
+      }, {});
+      assert.equal(statusCounts[401], 25);
+      assert.equal(statusCounts[429], 5);
+      assert.ok(argon2CheckoutsObserved.every((c) => c === 0));
+      // Zero pending reservations left unsettled; strictly 25 failed login_ip rows in store
+      assert.equal(rateState.rows.filter((r) => r.attemptKind === 'pending').length, 0);
+      assert.equal(
+        rateState.rows.filter((r) => r.scope === 'login_ip' && r.attemptKind === 'failed').length,
+        25
       );
-      assert.ok(sqlStatements.includes('COMMIT'));
-      assert.equal(sqlStatements.includes('ROLLBACK'), false);
-
-      const auditCall = loggedQueries.find((q) => q.sql.includes('public.audit_append'));
-      assert.ok(auditCall);
-      assert.ok(auditCall.values?.includes(AUTH_AUDIT_EVENTS.LOGIN_FAILED));
-      // Must NOT trust spoofed X-Forwarded-For IP
-      assert.equal(JSON.stringify(auditCall.values).includes('203.0.113.99'), false);
     });
   });
 
-  it('returns HTTP 429 + Retry-After on 6th attempt without inserting extra failed attempt or auth.login.failed audit row', async () => {
-    const executedSql: string[] = [];
+  it('FIX 1 cleanup: deletes pending reservations on infrastructure failure during verification', async () => {
+    const rateState = createInMemoryRateLimitState();
+
+    mock.method(pool, 'query', async (sql: string, values?: unknown[]) => {
+      const handled = rateState.handleRateLimitSql(sql, values);
+      if (handled) return handled;
+      return { rows: [] };
+    });
+
     mock.method(pool, 'connect', async () => {
       return {
-        async query(sql: string) {
-          executedSql.push(sql);
-          if (sql.includes('FROM public.auth_rate_limit_attempts')) {
-            return { rows: [{ attempt_count: 5, retry_after_seconds: 420 }] };
-          }
+        async query(sql: string, values?: unknown[]) {
+          const handled = rateState.handleRateLimitSql(sql, values);
+          if (handled) return handled;
           return { rows: [] };
         },
         release() {},
       };
     });
 
-    const app = createApp({
-      corsOrigin: 'http://localhost:3000',
-      totpEncryptionKey: TEST_TOTP_KEY,
-    });
-
-    await withServer(app, async (baseUrl) => {
-      const res = await fetch(`${baseUrl}/api/v1/auth/login`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          origin: 'http://localhost:3000',
-        },
-        body: JSON.stringify({
-          email: 'user@example.com',
-          password: 'any-password',
+    await assert.rejects(
+      () =>
+        executeReservedRateLimitedWork({
+          buckets: [
+            { scope: 'login', normalizedIdentifier: 'err@example.com', sourceIp: '127.0.0.1' },
+            { scope: 'login_ip', normalizedIdentifier: '', sourceIp: '127.0.0.1' },
+          ],
+          afterReserve: async () => {
+            assert.equal(rateState.rows.filter((r) => r.attemptKind === 'pending').length, 2);
+            throw new Error('Transient infrastructure error');
+          },
+          settleInTx: async () => ({ outcome: 'success', data: 'ok' }),
         }),
-      });
+      /Transient infrastructure error/
+    );
 
-      assert.equal(res.status, 429);
-      assert.equal(res.headers.get('retry-after'), '420');
-      assert.equal(((await res.json()) as { error: { code: string } }).error.code, 'RATE_LIMITED');
-      assert.equal(
-        executedSql.some((s) => s.includes('INSERT INTO public.auth_rate_limit_attempts')),
-        false
-      );
-      assert.equal(
-        executedSql.some((s) => s.includes('public.audit_append')),
-        false
-      );
-    });
+    assert.equal(rateState.rows.length, 0);
   });
 
-  it('rejects cross-origin, missing-origin, and malformed-origin cookie-less login requests via CSRF Origin enforcement', async () => {
-    let dbTouched = false;
-    mock.method(pool, 'connect', async () => {
-      dbTouched = true;
-      throw new Error('DB should not be reached when Origin validation rejects');
-    });
-
-    const app = createApp({
-      corsOrigin: 'http://localhost:3000',
-      totpEncryptionKey: TEST_TOTP_KEY,
-    });
-
-    await withServer(app, async (baseUrl) => {
-      const crossOrigin = await fetch(`${baseUrl}/api/v1/auth/login`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          origin: 'https://evil.example',
-        },
-        body: JSON.stringify({ email: 'user@example.com', password: 'Password123!' }),
-      });
-      assert.equal(crossOrigin.status, 403);
-      assert.equal(
-        ((await crossOrigin.json()) as { error: { code: string } }).error.code,
-        'CSRF_INVALID'
-      );
-
-      const missingOrigin = await fetch(`${baseUrl}/api/v1/auth/login`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ email: 'user@example.com', password: 'Password123!' }),
-      });
-      assert.equal(missingOrigin.status, 403);
-      assert.equal(
-        ((await missingOrigin.json()) as { error: { code: string } }).error.code,
-        'CSRF_INVALID'
-      );
-
-      const nullOrigin = await fetch(`${baseUrl}/api/v1/auth/login`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          origin: 'null',
-        },
-        body: JSON.stringify({ email: 'user@example.com', password: 'Password123!' }),
-      });
-      assert.equal(nullOrigin.status, 403);
-      assert.equal(
-        ((await nullOrigin.json()) as { error: { code: string } }).error.code,
-        'CSRF_INVALID'
-      );
-
-      const badReferer = await fetch(`${baseUrl}/api/v1/auth/login`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          referer: 'not-a-valid-url',
-        },
-        body: JSON.stringify({ email: 'user@example.com', password: 'Password123!' }),
-      });
-      assert.equal(badReferer.status, 403);
-      assert.equal(
-        ((await badReferer.json()) as { error: { code: string } }).error.code,
-        'CSRF_INVALID'
-      );
-      assert.equal(dbTouched, false);
-    });
-  });
-
-  it('returns indistinguishable 401 AUTHENTICATION_FAILED for unknown email and inactive account with SYSTEM_INTERNAL attribution on unknown email', async () => {
-    const auditInputs: unknown[][] = [];
+  it('FIX 2, FIX 5, FIX 8 & T3: validates Set-Cookie Secure/HttpOnly/SameSite/Path, TRUST_PROXY hops vs false, and idempotent 204 logout', async () => {
+    const rateState = createInMemoryRateLimitState();
     const passwordHash = await hashPassword('RightPassword123!');
+    const validCsrf = issueCsrfToken(60_000);
+    let sessionRevoked = false;
+    const auditActions: string[] = [];
+    const loggedAuditIps: Array<string | null> = [];
+
+    const activeSession = buildActiveSession({ csrfTokenHash: validCsrf.tokenHash });
+
+    mock.method(pool, 'query', async (sql: string, values?: unknown[]) => {
+      const handled = rateState.handleRateLimitSql(sql, values);
+      if (handled) return handled;
+      return { rows: [] };
+    });
 
     mock.method(pool, 'connect', async () => {
       return {
         async query(sql: string, values?: unknown[]) {
-          if (sql.includes('FROM public.auth_rate_limit_attempts')) {
-            return { rows: [{ attempt_count: 0, retry_after_seconds: null }] };
-          }
+          const handled = rateState.handleRateLimitSql(sql, values);
+          if (handled) return handled;
           if (sql.includes('FROM public.users')) {
-            const email = values?.[0];
-            if (email === 'suspended@hadeer.example') {
-              return {
-                rows: [
-                  {
-                    id: '99999999-9999-4999-8999-999999999999',
-                    email: 'suspended@hadeer.example',
-                    password_hash: passwordHash,
-                    user_type: 'STAFF',
-                    account_status: 'SUSPENDED',
-                    person_id: null,
-                    roles: ['EDITOR'],
-                    is_platform_owner: false,
-                    totp_secret_encrypted: null,
-                  },
-                ],
-              };
-            }
-            return { rows: [] };
+            return {
+              rows: [
+                {
+                  id: activeSession.userId,
+                  email: 'staff@hadeer.example',
+                  password_hash: passwordHash,
+                  user_type: 'STAFF',
+                  account_status: 'ACTIVE',
+                  person_id: activeSession.personId,
+                  roles: ['EDITOR'],
+                  is_platform_owner: false,
+                  totp_secret_encrypted: null,
+                },
+              ],
+            };
+          }
+          if (sql.includes('INSERT INTO public.user_sessions')) {
+            return { rows: [{ id: activeSession.sessionId, authenticated_at: new Date() }] };
+          }
+          if (sql.includes('UPDATE public.user_sessions') && sql.includes('revoked_at = now()')) {
+            if (sessionRevoked) return { rows: [] };
+            sessionRevoked = true;
+            return { rows: [{ id: activeSession.sessionId }] };
           }
           if (sql.includes('public.audit_append')) {
-            auditInputs.push(values ?? []);
+            auditActions.push(String(values?.[2] ?? ''));
+            loggedAuditIps.push((values?.[6] as string | null) ?? null);
             return { rows: [buildMockAuditRow(values)] };
           }
           return { rows: [] };
@@ -560,99 +462,168 @@ describe('Batch C Auth Security Controls, Middleware, CSRF & Audit Transaction B
       };
     });
 
-    const app = createApp({
-      corsOrigin: 'http://localhost:3000',
+    // Production app with secureCookies: true & trustProxy: false -> ignores X-Forwarded-For & sets Secure cookies (T3)
+    const prodApp = createApp({
+      corsOrigin: 'https://hadeer.example.com',
       totpEncryptionKey: TEST_TOTP_KEY,
+      secureCookies: true,
+      trustProxy: false,
+      sessionLoader: async (tokenHash) => {
+        if (!sessionRevoked && tokenHash === hashOpaqueToken('live-session-token')) {
+          return activeSession;
+        }
+        return null;
+      },
     });
 
-    await withServer(app, async (baseUrl) => {
-      const unknownRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
+    await withServer(prodApp, async (baseUrl) => {
+      const loginRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          origin: 'http://localhost:3000',
+          origin: 'https://hadeer.example.com',
+          'x-forwarded-for': '203.0.113.99',
         },
-        body: JSON.stringify({ email: 'nobody@hadeer.example', password: 'WrongPassword!' }),
+        body: JSON.stringify({ email: 'staff@hadeer.example', password: 'RightPassword123!' }),
       });
-      const suspendedRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          origin: 'http://localhost:3000',
-        },
-        body: JSON.stringify({ email: 'suspended@hadeer.example', password: 'RightPassword123!' }),
-      });
+      assert.equal(loginRes.status, 200);
+      assert.equal(loggedAuditIps[0], '127.0.0.1');
 
-      assert.equal(unknownRes.status, 401);
-      assert.equal(suspendedRes.status, 401);
-      assert.deepEqual(await unknownRes.json(), await suspendedRes.json());
-      assert.equal(auditInputs[0]?.[0], null);
-      assert.equal(auditInputs[0]?.[1], 'SYSTEM_INTERNAL');
-      assert.equal(auditInputs[0]?.[2], AUTH_AUDIT_EVENTS.LOGIN_FAILED);
+      const setCookies = loginRes.headers.getSetCookie();
+      const sessionSet = setCookies.find((c) => c.startsWith(`${SESSION_COOKIE_NAME}=`));
+      const csrfSet = setCookies.find((c) => c.startsWith(`${CSRF_COOKIE_NAME}=`));
+      assert.ok(sessionSet);
+      assert.ok(csrfSet);
+      assert.match(sessionSet, /HttpOnly/i);
+      assert.match(sessionSet, /SameSite=Lax/i);
+      assert.match(sessionSet, /Path=\//i);
+      assert.match(sessionSet, /Secure/i);
+      assert.match(csrfSet, /SameSite=Lax/i);
+      assert.match(csrfSet, /Path=\//i);
+      assert.match(csrfSet, /Secure/i);
+
+      // Cross-origin logout -> 403 CSRF_INVALID
+      const crossLogout = await fetch(`${baseUrl}/api/v1/auth/logout`, {
+        method: 'POST',
+        headers: {
+          origin: 'https://evil.example',
+          cookie: `${SESSION_COOKIE_NAME}=live-session-token; ${CSRF_COOKIE_NAME}=${validCsrf.rawToken}`,
+          'x-csrf-token': validCsrf.rawToken,
+        },
+      });
+      assert.equal(crossLogout.status, 403);
+      assert.equal(
+        ((await crossLogout.json()) as { error: { code: string } }).error.code,
+        'CSRF_INVALID'
+      );
+
+      // Live logout with invalid X-CSRF-Token -> 403 CSRF_INVALID
+      const badCsrfLogout = await fetch(`${baseUrl}/api/v1/auth/logout`, {
+        method: 'POST',
+        headers: {
+          origin: 'https://hadeer.example.com',
+          cookie: `${SESSION_COOKIE_NAME}=live-session-token; ${CSRF_COOKIE_NAME}=${validCsrf.rawToken}`,
+          'x-csrf-token': `${'f'.repeat(64)}.${Date.now() + 60_000}`,
+        },
+      });
+      assert.equal(badCsrfLogout.status, 403);
+      assert.equal(
+        ((await badCsrfLogout.json()) as { error: { code: string } }).error.code,
+        'CSRF_INVALID'
+      );
+
+      // First valid logout -> 204, clears all 3 cookies, emits ONE auth.session.revoked
+      const logout1 = await fetch(`${baseUrl}/api/v1/auth/logout`, {
+        method: 'POST',
+        headers: {
+          origin: 'https://hadeer.example.com',
+          cookie: `${SESSION_COOKIE_NAME}=live-session-token; ${CSRF_COOKIE_NAME}=${validCsrf.rawToken}`,
+          'x-csrf-token': validCsrf.rawToken,
+        },
+      });
+      assert.equal(logout1.status, 204);
+      const cleared1 = logout1.headers.getSetCookie().join('\n');
+      assert.ok(cleared1.includes(`${SESSION_COOKIE_NAME}=`));
+      assert.ok(cleared1.includes(`${MFA_CHALLENGE_COOKIE_NAME}=`));
+      assert.ok(cleared1.includes(`${CSRF_COOKIE_NAME}=`));
+
+      // Second consecutive logout (stale cookie, no CSRF needed once session revoked) -> 204, clears all 3, NO duplicate audit
+      const logout2 = await fetch(`${baseUrl}/api/v1/auth/logout`, {
+        method: 'POST',
+        headers: {
+          origin: 'https://hadeer.example.com',
+          cookie: `${SESSION_COOKIE_NAME}=live-session-token`,
+        },
+      });
+      assert.equal(logout2.status, 204);
+      const cleared2 = logout2.headers.getSetCookie().join('\n');
+      assert.ok(cleared2.includes(`${SESSION_COOKIE_NAME}=`));
+      assert.ok(cleared2.includes(`${MFA_CHALLENGE_COOKIE_NAME}=`));
+      assert.ok(cleared2.includes(`${CSRF_COOKIE_NAME}=`));
+      assert.equal(auditActions.filter((a) => a === AUTH_AUDIT_EVENTS.SESSION_REVOKED).length, 1);
+    });
+
+    // FIX 8: trustProxy: 1 accepts forwarded IP
+    const proxiedApp = createApp({
+      corsOrigin: 'http://localhost:3000',
+      totpEncryptionKey: TEST_TOTP_KEY,
+      trustProxy: 1,
+    });
+    await withServer(proxiedApp, async (baseUrl) => {
+      await fetch(`${baseUrl}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'http://localhost:3000',
+          'x-forwarded-for': '198.51.100.77',
+        },
+        body: JSON.stringify({ email: 'staff@hadeer.example', password: 'WrongPassword!' }),
+      });
+      assert.equal(loggedAuditIps[loggedAuditIps.length - 1], '198.51.100.77');
     });
   });
 
-  it('completes MFA login, enforces 5m reauth & CSRF, discloses TOTP setup once with no-store, locks concurrent enrollments, and never mislabels TOTP failures', async () => {
-    const passwordHash = await hashPassword('StrongPassword123!');
-    const totpSecret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
-    const encryptedTotp = encryptTotpSecret(totpSecret, TEST_TOTP_KEY);
-    const csrfForSession = issueCsrfToken(60_000);
-    const staleReauthSession = buildActiveSession({
-      csrfTokenHash: csrfForSession.tokenHash,
-      authenticationLevel: 'mfa',
-      reauthenticatedAt: new Date(Date.now() - 6 * 60 * 1000),
-      totpSecretEncrypted: null,
-    });
-    const recentReauthPasswordSession = buildActiveSession({
-      csrfTokenHash: csrfForSession.tokenHash,
-      authenticationLevel: 'password',
-      reauthenticatedAt: new Date(),
-      totpSecretEncrypted: null,
-    });
-    const recentReauthMfaSession = buildActiveSession({
-      csrfTokenHash: csrfForSession.tokenHash,
-      authenticationLevel: 'mfa',
-      reauthenticatedAt: new Date(),
-      totpSecretEncrypted: encryptedTotp,
-    });
-
-    let userTotpSecretEncrypted: string | null = encryptedTotp;
-    let storedPendingEncrypted: string | null = null;
-    let storedPendingExpiresAt: Date | null = null;
+  it('FIX 4, T4, T6 & T8: handles TOTP key rotation, 503 MFA_UNAVAILABLE without bypass, expired MFA challenge rejection, and zero secret logging', async () => {
+    const rateState = createInMemoryRateLimitState();
+    const secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
+    const encryptedWithPrev = encryptTotpSecret(secret, TEST_PREVIOUS_KEY);
+    let storedEncryptedSecret = encryptedWithPrev;
+    let challengeExpiresAt = new Date(Date.now() + 300_000);
     let lastVerifiedStep: bigint | null = null;
-    let enrollmentLockBusy = false;
-    const emittedAuditActions: string[] = [];
+    const emittedAudits: Array<{ action: string; payload: Record<string, unknown> }> = [];
+    const logChunks: string[] = [];
 
-    const mfaMockQuery = async (sql: string, values?: unknown[]) => {
-      if (sql.includes('pg_try_advisory_xact_lock')) {
-        return { rows: [{ acquired: !enrollmentLockBusy }] };
-      }
-      if (sql.includes('FROM public.auth_rate_limit_attempts')) {
-        return { rows: [{ attempt_count: 0, retry_after_seconds: null }] };
-      }
+    const testLogger = createLogger({
+      destination: new Writable({
+        write(chunk, _enc, cb) {
+          logChunks.push(chunk.toString('utf8'));
+          cb();
+        },
+      }),
+    });
+
+    const mockQuery = async (sql: string, values?: unknown[]) => {
+      const handled = rateState.handleRateLimitSql(sql, values);
+      if (handled) return handled;
       if (sql.includes('FROM public.users')) {
         return {
           rows: [
             {
-              id: recentReauthMfaSession.userId,
+              id: '22222222-2222-4222-8222-222222222222',
               email: 'mfa@hadeer.example',
-              password_hash: passwordHash,
+              password_hash: 'hash',
               user_type: 'STAFF',
               account_status: 'ACTIVE',
-              person_id: recentReauthMfaSession.personId,
+              person_id: '33333333-3333-4333-8333-333333333333',
               roles: ['ADMIN'],
               is_platform_owner: false,
-              totp_secret_encrypted: userTotpSecretEncrypted,
+              totp_secret_encrypted: storedEncryptedSecret,
             },
           ],
         };
       }
       if (sql.includes('UPDATE public.users') && sql.includes('totp_secret_encrypted = $2')) {
-        userTotpSecretEncrypted = String(values?.[1] ?? '');
-        return { rows: [] };
-      }
-      if (sql.includes('UPDATE public.users') && sql.includes('totp_secret_encrypted = NULL')) {
-        userTotpSecretEncrypted = null;
+        storedEncryptedSecret = String(values?.[1] ?? '');
         return { rows: [] };
       }
       if (sql.includes('FROM public.mfa_challenges')) {
@@ -660,8 +631,8 @@ describe('Batch C Auth Security Controls, Middleware, CSRF & Audit Transaction B
           rows: [
             {
               id: '44444444-4444-4444-8444-444444444444',
-              user_id: recentReauthMfaSession.userId,
-              expires_at: new Date(Date.now() + 300_000),
+              user_id: '22222222-2222-4222-8222-222222222222',
+              expires_at: challengeExpiresAt,
               consumed_at: null,
             },
           ],
@@ -672,430 +643,329 @@ describe('Batch C Auth Security Controls, Middleware, CSRF & Audit Transaction B
       }
       if (
         sql.includes('INSERT INTO public.user_totp_state') &&
-        sql.includes('pending_expires_at') &&
-        !sql.includes('last_verified_step')
+        sql.includes('last_verified_step')
       ) {
-        storedPendingEncrypted = String(values?.[1] ?? '');
-        storedPendingExpiresAt = new Date(Date.now() + 900_000);
-        return { rows: [{ pending_expires_at: storedPendingExpiresAt }] };
+        const step = BigInt(String(values?.[1] ?? '0'));
+        if (lastVerifiedStep !== null && step <= lastVerifiedStep) return { rows: [] };
+        lastVerifiedStep = step;
+        return { rows: [{ last_verified_step: step.toString() }] };
       }
-      if (sql.includes('INSERT INTO public.user_totp_state') && sql.includes('enabled_at')) {
-        lastVerifiedStep = BigInt(String(values?.[1] ?? '0'));
-        storedPendingEncrypted = null;
-        storedPendingExpiresAt = null;
+      if (sql.includes('INSERT INTO public.user_sessions')) {
+        return {
+          rows: [{ id: '55555555-5555-4555-8555-555555555555', authenticated_at: new Date() }],
+        };
+      }
+      if (sql.includes('public.audit_append')) {
+        const row = buildMockAuditRow(values);
+        emittedAudits.push({ action: row.action, payload: row.payload_snapshot });
+        return { rows: [row] };
+      }
+      return { rows: [] };
+    };
+
+    mock.method(pool, 'query', mockQuery);
+    mock.method(pool, 'connect', async () => ({ query: mockQuery, release() {} }));
+
+    const csrfChallenge = issueCsrfToken(300_000);
+
+    // 1. Wrong key -> 503 MFA_UNAVAILABLE, commits auth.login.failed (totp_decrypt_failed), zero secret/ciphertext in logs/body
+    const wrongKeyApp = createApp({
+      corsOrigin: 'http://localhost:3000',
+      logger: testLogger,
+      totpEncryptionKey: TEST_WRONG_KEY,
+    });
+    await withServer(wrongKeyApp, async (baseUrl) => {
+      // T4: Invalid CSRF on MFA challenge asserts exact 403 + CSRF_INVALID
+      const badCsrf = await fetch(`${baseUrl}/api/v1/auth/mfa/verify`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'http://localhost:3000',
+          cookie: `${MFA_CHALLENGE_COOKIE_NAME}=raw-challenge; ${CSRF_COOKIE_NAME}=${csrfChallenge.rawToken}`,
+          'x-csrf-token': `${'e'.repeat(64)}.${Date.now() + 60_000}`,
+        },
+        body: JSON.stringify({ code: generateTotpCode(secret) }),
+      });
+      assert.equal(badCsrf.status, 403);
+      assert.equal(
+        ((await badCsrf.json()) as { error: { code: string } }).error.code,
+        'CSRF_INVALID'
+      );
+
+      // Wrong key returns 503 MFA_UNAVAILABLE
+      const failDecryptRes = await fetch(`${baseUrl}/api/v1/auth/mfa/verify`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'http://localhost:3000',
+          cookie: `${MFA_CHALLENGE_COOKIE_NAME}=raw-challenge; ${CSRF_COOKIE_NAME}=${csrfChallenge.rawToken}`,
+          'x-csrf-token': csrfChallenge.rawToken,
+        },
+        body: JSON.stringify({ code: generateTotpCode(secret) }),
+      });
+      assert.equal(failDecryptRes.status, 503);
+      const errBody = (await failDecryptRes.json()) as { error: { code: string } };
+      assert.equal(errBody.error.code, 'MFA_UNAVAILABLE');
+      assert.equal(emittedAudits[0]?.action, AUTH_AUDIT_EVENTS.LOGIN_FAILED);
+      assert.equal(emittedAudits[0]?.payload.reason, 'totp_decrypt_failed');
+
+      // T6: Expired MFA challenge rejected and inserts zero session
+      challengeExpiresAt = new Date(Date.now() - 10_000);
+      const expiredChallengeRes = await fetch(`${baseUrl}/api/v1/auth/mfa/verify`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'http://localhost:3000',
+          cookie: `${MFA_CHALLENGE_COOKIE_NAME}=raw-challenge; ${CSRF_COOKIE_NAME}=${csrfChallenge.rawToken}`,
+          'x-csrf-token': csrfChallenge.rawToken,
+        },
+        body: JSON.stringify({ code: generateTotpCode(secret) }),
+      });
+      assert.equal(expiredChallengeRes.status, 401);
+      assert.equal(
+        ((await expiredChallengeRes.json()) as { error: { code: string } }).error.code,
+        'MFA_CHALLENGE_INVALID'
+      );
+      challengeExpiresAt = new Date(Date.now() + 300_000);
+    });
+
+    // 2. Key rotation: { currentKey, previousKey } succeeds and auto-re-encrypts under currentKey
+    const rotationApp = createApp({
+      corsOrigin: 'http://localhost:3000',
+      logger: testLogger,
+      totpEncryptionKey: TEST_TOTP_KEY,
+      totpEncryptionKeyPrevious: TEST_PREVIOUS_KEY,
+    });
+    const totpCode = generateTotpCode(secret);
+    await withServer(rotationApp, async (baseUrl) => {
+      // Failed TOTP code does NOT re-encrypt
+      const wrongCodeRes = await fetch(`${baseUrl}/api/v1/auth/mfa/verify`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'http://localhost:3000',
+          cookie: `${MFA_CHALLENGE_COOKIE_NAME}=raw-challenge; ${CSRF_COOKIE_NAME}=${csrfChallenge.rawToken}`,
+          'x-csrf-token': csrfChallenge.rawToken,
+        },
+        body: JSON.stringify({ code: generateTotpCode(secret, Date.now() + 90_000) }),
+      });
+      assert.equal(wrongCodeRes.status, 401);
+      assert.equal(storedEncryptedSecret, encryptedWithPrev);
+
+      // Valid TOTP code decrypts with previousKey & re-encrypts DB row with currentKey
+      const okRes = await fetch(`${baseUrl}/api/v1/auth/mfa/verify`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'http://localhost:3000',
+          cookie: `${MFA_CHALLENGE_COOKIE_NAME}=raw-challenge; ${CSRF_COOKIE_NAME}=${csrfChallenge.rawToken}`,
+          'x-csrf-token': csrfChallenge.rawToken,
+        },
+        body: JSON.stringify({ code: totpCode }),
+      });
+      assert.equal(okRes.status, 200);
+      assert.notEqual(storedEncryptedSecret, encryptedWithPrev);
+    });
+
+    // Subsequent verification succeeds with currentKey ALONE (previousKey unset)
+    const currentOnlyApp = createApp({
+      corsOrigin: 'http://localhost:3000',
+      logger: testLogger,
+      totpEncryptionKey: TEST_TOTP_KEY,
+    });
+    await withServer(currentOnlyApp, async (baseUrl) => {
+      const nextStepCode = generateTotpCode(secret, Date.now() + 30_000);
+      const okCurrentOnly = await fetch(`${baseUrl}/api/v1/auth/mfa/verify`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'http://localhost:3000',
+          cookie: `${MFA_CHALLENGE_COOKIE_NAME}=raw-challenge; ${CSRF_COOKIE_NAME}=${csrfChallenge.rawToken}`,
+          'x-csrf-token': csrfChallenge.rawToken,
+        },
+        body: JSON.stringify({ code: nextStepCode }),
+      });
+      assert.equal(okCurrentOnly.status, 200);
+    });
+
+    // T8: Zero secrets, ciphertext, TOTP codes, or encryption keys in serialized Pino logs or audit snapshots
+    const serializedLogs = logChunks.join('');
+    const serializedAudits = JSON.stringify(emittedAudits);
+    for (const sensitive of [
+      secret,
+      totpCode,
+      encryptedWithPrev,
+      storedEncryptedSecret,
+      TEST_TOTP_KEY.toString('base64'),
+      TEST_PREVIOUS_KEY.toString('base64'),
+    ]) {
+      assert.equal(serializedLogs.includes(sensitive), false);
+      assert.equal(serializedAudits.includes(sensitive), false);
+    }
+  });
+
+  it('FIX 3 & FIX 12: activating TOTP revokes all other sessions with auth.session.revoked; disabling clears last_verified_step', async () => {
+    const rateState = createInMemoryRateLimitState();
+    const secret = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
+    const pendingEncrypted = encryptTotpSecret(secret, TEST_TOTP_KEY);
+    let activeEncrypted: string | null = null;
+    let disableClearedLastStep = false;
+    const emittedAudits: Array<{
+      action: string;
+      entityId: string;
+      payload: Record<string, unknown>;
+    }> = [];
+    const csrfToken = issueCsrfToken(60_000);
+
+    const activeSessionA = buildActiveSession({
+      sessionId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      csrfTokenHash: csrfToken.tokenHash,
+      authenticationLevel: 'mfa',
+      reauthenticatedAt: new Date(),
+    });
+    const sessionBId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+
+    const mockQuery = async (sql: string, values?: unknown[]) => {
+      const handled = rateState.handleRateLimitSql(sql, values);
+      if (handled) return handled;
+      if (sql.includes('FROM public.users')) {
+        return {
+          rows: [
+            {
+              id: activeSessionA.userId,
+              email: 'mfa@hadeer.example',
+              password_hash: 'hash',
+              user_type: 'STAFF',
+              account_status: 'ACTIVE',
+              person_id: activeSessionA.personId,
+              roles: ['ADMIN'],
+              is_platform_owner: false,
+              totp_secret_encrypted: activeEncrypted,
+            },
+          ],
+        };
+      }
+      if (sql.includes('FROM public.user_totp_state')) {
+        return {
+          rows: [
+            {
+              user_id: activeSessionA.userId,
+              pending_secret_encrypted: pendingEncrypted,
+              pending_expires_at: new Date(Date.now() + 900_000),
+              last_verified_step: null,
+              enabled_at: null,
+            },
+          ],
+        };
+      }
+      if (sql.includes('UPDATE public.users') && sql.includes('totp_secret_encrypted = $2')) {
+        activeEncrypted = String(values?.[1] ?? '');
+        return { rows: [] };
+      }
+      if (sql.includes('UPDATE public.users') && sql.includes('totp_secret_encrypted = NULL')) {
+        activeEncrypted = null;
+        return { rows: [] };
+      }
+      if (
+        sql.includes('UPDATE public.user_totp_state') &&
+        sql.includes('last_verified_step = NULL')
+      ) {
+        disableClearedLastStep = true;
         return { rows: [] };
       }
       if (
         sql.includes('INSERT INTO public.user_totp_state') &&
         sql.includes('last_verified_step')
       ) {
-        const candidateStep = BigInt(String(values?.[1] ?? '0'));
-        if (lastVerifiedStep !== null && candidateStep <= lastVerifiedStep) {
-          return { rows: [] };
-        }
-        lastVerifiedStep = candidateStep;
-        return { rows: [{ last_verified_step: candidateStep.toString() }] };
+        return { rows: [{ last_verified_step: String(values?.[1] ?? '1') }] };
       }
-      if (sql.includes('FROM public.user_totp_state')) {
-        return {
-          rows: [
-            {
-              user_id: recentReauthMfaSession.userId,
-              pending_secret_encrypted: storedPendingEncrypted,
-              pending_expires_at: storedPendingExpiresAt,
-              last_verified_step: lastVerifiedStep === null ? null : lastVerifiedStep.toString(),
-              enabled_at: userTotpSecretEncrypted ? new Date() : null,
-            },
-          ],
-        };
-      }
-      if (sql.includes('INSERT INTO public.mfa_challenges')) {
-        return {
-          rows: [
-            {
-              id: '44444444-4444-4444-8444-444444444444',
-              expires_at: new Date(Date.now() + 300_000),
-            },
-          ],
-        };
-      }
-      if (sql.includes('INSERT INTO public.user_sessions')) {
-        return {
-          rows: [
-            {
-              id: '55555555-5555-4555-8555-555555555555',
-              authenticated_at: new Date(),
-            },
-          ],
-        };
-      }
-      if (sql.includes('UPDATE public.user_sessions') && sql.includes('revoked_at = now()')) {
-        return { rows: [{ id: recentReauthMfaSession.sessionId }] };
-      }
-      if (sql.includes('UPDATE public.user_sessions') && sql.includes('csrf_token_hash = $2')) {
-        return { rows: [] };
+      if (sql.includes('UPDATE public.user_sessions') && sql.includes('id <> $2')) {
+        assert.equal(values?.[1], activeSessionA.sessionId);
+        return { rows: [{ id: sessionBId }] };
       }
       if (sql.includes('public.audit_append')) {
-        if (typeof values?.[2] === 'string') {
-          emittedAuditActions.push(values[2]);
-        }
-        return { rows: [buildMockAuditRow(values)] };
+        const row = buildMockAuditRow(values);
+        emittedAudits.push({
+          action: row.action,
+          entityId: row.entity_id,
+          payload: row.payload_snapshot,
+        });
+        return { rows: [row] };
       }
       return { rows: [] };
     };
 
-    mock.method(pool, 'query', mfaMockQuery);
-    mock.method(pool, 'connect', async () => {
-      return {
-        query: mfaMockQuery,
-        release() {},
-      };
-    });
+    mock.method(pool, 'query', mockQuery);
+    mock.method(pool, 'connect', async () => ({ query: mockQuery, release() {} }));
 
     const app = createApp({
       corsOrigin: 'http://localhost:3000',
       totpEncryptionKey: TEST_TOTP_KEY,
-      sessionLoader: async (tokenHash) => {
-        if (tokenHash === hashOpaqueToken('stale-reauth-session')) {
-          return staleReauthSession;
-        }
-        if (tokenHash === hashOpaqueToken('recent-pw-session')) {
-          return recentReauthPasswordSession;
-        }
-        if (tokenHash === hashOpaqueToken('recent-mfa-session')) {
-          return recentReauthMfaSession;
-        }
-        return null;
-      },
+      sessionLoader: async (tokenHash) =>
+        tokenHash === hashOpaqueToken('session-a-token') ? activeSessionA : null,
     });
 
     await withServer(app, async (baseUrl) => {
-      // Login returns MFA_REQUIRED + challenge cookie + csrfToken, NOT full session
-      const loginRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
+      const activateRes = await fetch(`${baseUrl}/api/v1/auth/totp/activate`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
           origin: 'http://localhost:3000',
+          cookie: `${SESSION_COOKIE_NAME}=session-a-token; ${CSRF_COOKIE_NAME}=${csrfToken.rawToken}`,
+          'x-csrf-token': csrfToken.rawToken,
         },
-        body: JSON.stringify({
-          email: 'mfa@hadeer.example',
-          password: 'StrongPassword123!',
-        }),
+        body: JSON.stringify({ code: generateTotpCode(secret) }),
       });
-      assert.equal(loginRes.status, 200);
-      const loginJson = (await loginRes.json()) as {
-        status: string;
-        csrfToken: string;
-        expiresAt: string;
-      };
-      assert.equal(loginJson.status, 'MFA_REQUIRED');
-      const setCookies = loginRes.headers.getSetCookie();
-      const challengeCookie = setCookies.find((c) => c.startsWith(`${MFA_CHALLENGE_COOKIE_NAME}=`));
-      const csrfCookie = setCookies.find((c) => c.startsWith(`${CSRF_COOKIE_NAME}=`));
-      assert.ok(challengeCookie);
-      assert.ok(csrfCookie);
-      assert.equal(setCookies.filter((c) => c.startsWith(`${CSRF_COOKIE_NAME}=`)).length, 1);
-
-      const rawChallengeValue = challengeCookie.split(';')[0]!;
-      const rawCsrfCookieValue = csrfCookie.split(';')[0]!;
-
-      // Invalid MFA challenge CSRF token rejected with 403
-      const badMfaCsrf = await fetch(`${baseUrl}/api/v1/auth/mfa/verify`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          origin: 'http://localhost:3000',
-          cookie: `${rawChallengeValue}; ${rawCsrfCookieValue}`,
-          'x-csrf-token': `${'e'.repeat(64)}.${Date.now() + 60_000}`,
-        },
-        body: JSON.stringify({ code: generateTotpCode(totpSecret) }),
-      });
-      assert.equal(badMfaCsrf.status, 403);
-
-      // Valid MFA challenge -> issues real mfa session cookie & emits auth.login.succeeded
-      const validTotp = generateTotpCode(totpSecret);
-      const mfaRes = await fetch(`${baseUrl}/api/v1/auth/mfa/verify`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          origin: 'http://localhost:3000',
-          cookie: `${rawChallengeValue}; ${rawCsrfCookieValue}`,
-          'x-csrf-token': loginJson.csrfToken,
-        },
-        body: JSON.stringify({ code: validTotp }),
-      });
-      assert.equal(mfaRes.status, 200);
-      const mfaJson = (await mfaRes.json()) as {
-        status: string;
-        principal: { authenticationLevel: string };
-      };
-      assert.equal(mfaJson.status, 'AUTHENTICATED');
-      assert.equal(mfaJson.principal.authenticationLevel, 'mfa');
-      assert.ok(emittedAuditActions.includes(AUTH_AUDIT_EVENTS.LOGIN_SUCCEEDED));
-
-      // Stale (>5m) reauthenticatedAt rejected (403 REAUTHENTICATION_REQUIRED) for enroll/activate/disable
-      const staleEnroll = await fetch(`${baseUrl}/api/v1/auth/totp/enroll`, {
-        method: 'POST',
-        headers: {
-          origin: 'http://localhost:3000',
-          cookie: `${SESSION_COOKIE_NAME}=stale-reauth-session; ${CSRF_COOKIE_NAME}=${csrfForSession.rawToken}`,
-          'x-csrf-token': csrfForSession.rawToken,
-        },
-      });
-      assert.equal(staleEnroll.status, 403);
-      assert.equal(
-        ((await staleEnroll.json()) as { error: { code: string } }).error.code,
-        'REAUTHENTICATION_REQUIRED'
+      assert.equal(activateRes.status, 200);
+      assert.ok(emittedAudits.some((e) => e.action === AUTH_AUDIT_EVENTS.TOTP_ENABLED));
+      const revokedAudit = emittedAudits.find(
+        (e) =>
+          e.action === AUTH_AUDIT_EVENTS.SESSION_REVOKED &&
+          e.entityId === sessionBId &&
+          e.payload.reason === 'totp_enabled'
       );
+      assert.ok(revokedAudit);
 
-      const staleActivate = await fetch(`${baseUrl}/api/v1/auth/totp/activate`, {
+      // Disable TOTP -> sets last_verified_step = NULL
+      const disableRes = await fetch(`${baseUrl}/api/v1/auth/totp/disable`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
           origin: 'http://localhost:3000',
-          cookie: `${SESSION_COOKIE_NAME}=stale-reauth-session; ${CSRF_COOKIE_NAME}=${csrfForSession.rawToken}`,
-          'x-csrf-token': csrfForSession.rawToken,
+          cookie: `${SESSION_COOKIE_NAME}=session-a-token; ${CSRF_COOKIE_NAME}=${csrfToken.rawToken}`,
+          'x-csrf-token': csrfToken.rawToken,
         },
-        body: JSON.stringify({ code: '123456' }),
+        body: JSON.stringify({ code: generateTotpCode(secret, Date.now() + 30_000) }),
       });
-      assert.equal(staleActivate.status, 403);
-      assert.equal(
-        ((await staleActivate.json()) as { error: { code: string } }).error.code,
-        'REAUTHENTICATION_REQUIRED'
-      );
-
-      const staleDisable = await fetch(`${baseUrl}/api/v1/auth/totp/disable`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          origin: 'http://localhost:3000',
-          cookie: `${SESSION_COOKIE_NAME}=stale-reauth-session; ${CSRF_COOKIE_NAME}=${csrfForSession.rawToken}`,
-          'x-csrf-token': csrfForSession.rawToken,
-        },
-        body: JSON.stringify({ code: '123456' }),
-      });
-      assert.equal(staleDisable.status, 403);
-      assert.equal(
-        ((await staleDisable.json()) as { error: { code: string } }).error.code,
-        'REAUTHENTICATION_REQUIRED'
-      );
-
-      // Reauthenticate rotates session and emits auth.session.revoked
-      const reauthRes = await fetch(`${baseUrl}/api/v1/auth/reauthenticate`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          origin: 'http://localhost:3000',
-          cookie: `${SESSION_COOKIE_NAME}=recent-pw-session; ${CSRF_COOKIE_NAME}=${csrfForSession.rawToken}`,
-          'x-csrf-token': csrfForSession.rawToken,
-        },
-        body: JSON.stringify({
-          password: 'StrongPassword123!',
-          code: generateTotpCode(totpSecret, Date.now() + 30_000),
-        }),
-      });
-      assert.equal(reauthRes.status, 200);
-      assert.ok(emittedAuditActions.includes(AUTH_AUDIT_EVENTS.SESSION_REVOKED));
-
-      // Clear active TOTP so enrollment tests run against an unenrolled user
-      userTotpSecretEncrypted = null;
-      lastVerifiedStep = null;
-
-      // Concurrent enrollment lock busy -> 409 TOTP_ENROLLMENT_CONFLICT with zero secret disclosure
-      enrollmentLockBusy = true;
-      const busyEnroll = await fetch(`${baseUrl}/api/v1/auth/totp/enroll`, {
-        method: 'POST',
-        headers: {
-          origin: 'http://localhost:3000',
-          cookie: `${SESSION_COOKIE_NAME}=recent-pw-session; ${CSRF_COOKIE_NAME}=${csrfForSession.rawToken}`,
-          'x-csrf-token': csrfForSession.rawToken,
-        },
-      });
-      assert.equal(busyEnroll.status, 409);
-      const busyBody = await busyEnroll.text();
-      assert.equal(busyBody.includes('otpauth://'), false);
-      assert.equal(busyBody.includes('manualEntryKey'), false);
-      enrollmentLockBusy = false;
-
-      // Enrollment returns one-time { provisioningUri, manualEntryKey } with Cache-Control: no-store
-      const enrollRes1 = await fetch(`${baseUrl}/api/v1/auth/totp/enroll`, {
-        method: 'POST',
-        headers: {
-          origin: 'http://localhost:3000',
-          cookie: `${SESSION_COOKIE_NAME}=recent-pw-session; ${CSRF_COOKIE_NAME}=${csrfForSession.rawToken}`,
-          'x-csrf-token': csrfForSession.rawToken,
-        },
-      });
-      assert.equal(enrollRes1.status, 200);
-      assert.equal(enrollRes1.headers.get('cache-control'), 'no-store');
-      const enroll1 = (await enrollRes1.json()) as {
-        status: string;
-        expiresAt: string;
-        provisioningUri: string;
-        manualEntryKey: string;
-      };
-      assert.equal(enroll1.status, 'PENDING_VERIFICATION');
-      assert.ok(enroll1.provisioningUri.startsWith('otpauth://totp/'));
-      assert.ok(enroll1.manualEntryKey.length >= 16);
-
-      // Re-initiating enrollment invalidates first pending secret and returns a new distinct secret
-      const enrollRes2 = await fetch(`${baseUrl}/api/v1/auth/totp/enroll`, {
-        method: 'POST',
-        headers: {
-          origin: 'http://localhost:3000',
-          cookie: `${SESSION_COOKIE_NAME}=recent-pw-session; ${CSRF_COOKIE_NAME}=${csrfForSession.rawToken}`,
-          'x-csrf-token': csrfForSession.rawToken,
-        },
-      });
-      assert.equal(enrollRes2.status, 200);
-      const enroll2 = (await enrollRes2.json()) as {
-        provisioningUri: string;
-        manualEntryKey: string;
-      };
-      assert.notEqual(enroll2.manualEntryKey, enroll1.manualEntryKey);
-
-      // Invalid TOTP activation code -> 401 without mislabeling auth.login.failed
-      const auditCountBeforeTotpFail = emittedAuditActions.filter(
-        (a) => a === AUTH_AUDIT_EVENTS.LOGIN_FAILED
-      ).length;
-      const badActivate = await fetch(`${baseUrl}/api/v1/auth/totp/activate`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          origin: 'http://localhost:3000',
-          cookie: `${SESSION_COOKIE_NAME}=recent-pw-session; ${CSRF_COOKIE_NAME}=${csrfForSession.rawToken}`,
-          'x-csrf-token': csrfForSession.rawToken,
-        },
-        body: JSON.stringify({
-          code: generateTotpCode(enroll2.manualEntryKey, Date.now() + 90_000),
-        }),
-      });
-      assert.equal(badActivate.status, 401);
-      assert.equal(
-        emittedAuditActions.filter((a) => a === AUTH_AUDIT_EVENTS.LOGIN_FAILED).length,
-        auditCountBeforeTotpFail
-      );
-
-      // Expired pending enrollment -> 400 TOTP_ENROLLMENT_MISSING
-      const savedExpiresAt = storedPendingExpiresAt;
-      storedPendingExpiresAt = new Date(Date.now() - 1000);
-      const expiredActivate = await fetch(`${baseUrl}/api/v1/auth/totp/activate`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          origin: 'http://localhost:3000',
-          cookie: `${SESSION_COOKIE_NAME}=recent-pw-session; ${CSRF_COOKIE_NAME}=${csrfForSession.rawToken}`,
-          'x-csrf-token': csrfForSession.rawToken,
-        },
-        body: JSON.stringify({ code: generateTotpCode(enroll2.manualEntryKey) }),
-      });
-      assert.equal(expiredActivate.status, 400);
-      assert.equal(
-        ((await expiredActivate.json()) as { error: { code: string } }).error.code,
-        'TOTP_ENROLLMENT_MISSING'
-      );
-      storedPendingExpiresAt = savedExpiresAt;
-
-      // Activating with valid secret2 succeeds & emits auth.totp.enabled
-      const newCode = generateTotpCode(enroll2.manualEntryKey);
-      const activateOk = await fetch(`${baseUrl}/api/v1/auth/totp/activate`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          origin: 'http://localhost:3000',
-          cookie: `${SESSION_COOKIE_NAME}=recent-pw-session; ${CSRF_COOKIE_NAME}=${csrfForSession.rawToken}`,
-          'x-csrf-token': csrfForSession.rawToken,
-        },
-        body: JSON.stringify({ code: newCode }),
-      });
-      assert.equal(activateOk.status, 200);
-      assert.ok(emittedAuditActions.includes(AUTH_AUDIT_EVENTS.TOTP_ENABLED));
-
-      // Password-only session cannot disable TOTP (403 MFA_REQUIRED)
-      const pwDisable = await fetch(`${baseUrl}/api/v1/auth/totp/disable`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          origin: 'http://localhost:3000',
-          cookie: `${SESSION_COOKIE_NAME}=recent-pw-session; ${CSRF_COOKIE_NAME}=${csrfForSession.rawToken}`,
-          'x-csrf-token': csrfForSession.rawToken,
-        },
-        body: JSON.stringify({ code: newCode }),
-      });
-      assert.equal(pwDisable.status, 403);
-      assert.equal(
-        ((await pwDisable.json()) as { error: { code: string } }).error.code,
-        'MFA_REQUIRED'
-      );
-
-      // Replaying `newCode` on disable fails (401) without emitting auth.login.failed; next step succeeds & emits auth.totp.disabled
-      const replayDisable = await fetch(`${baseUrl}/api/v1/auth/totp/disable`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          origin: 'http://localhost:3000',
-          cookie: `${SESSION_COOKIE_NAME}=recent-mfa-session; ${CSRF_COOKIE_NAME}=${csrfForSession.rawToken}`,
-          'x-csrf-token': csrfForSession.rawToken,
-        },
-        body: JSON.stringify({ code: newCode }),
-      });
-      assert.equal(replayDisable.status, 401);
-      assert.equal(
-        emittedAuditActions.filter((a) => a === AUTH_AUDIT_EVENTS.LOGIN_FAILED).length,
-        auditCountBeforeTotpFail
-      );
-
-      const nextStepCode = generateTotpCode(enroll2.manualEntryKey, Date.now() + 30_000);
-      const disableOk = await fetch(`${baseUrl}/api/v1/auth/totp/disable`, {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          origin: 'http://localhost:3000',
-          cookie: `${SESSION_COOKIE_NAME}=recent-mfa-session; ${CSRF_COOKIE_NAME}=${csrfForSession.rawToken}`,
-          'x-csrf-token': csrfForSession.rawToken,
-        },
-        body: JSON.stringify({ code: nextStepCode }),
-      });
-      assert.equal(disableOk.status, 200);
-      assert.ok(emittedAuditActions.includes(AUTH_AUDIT_EVENTS.TOTP_DISABLED));
-
-      // Session GET rejects expired CSRF token refresh when session is expired/revoked (401)
-      const refreshExpiredRes = await fetch(`${baseUrl}/api/v1/auth/session`, {
-        method: 'GET',
-        headers: {
-          cookie: `${SESSION_COOKIE_NAME}=recent-pw-session; ${CSRF_COOKIE_NAME}=expired`,
-        },
-      });
-      assert.equal(refreshExpiredRes.status, 401);
+      assert.equal(disableRes.status, 200);
+      assert.equal(disableClearedLastStep, true);
     });
   });
 
-  it('redacts x-csrf-token headers in HTTP logs', async () => {
-    const chunks: string[] = [];
-    const sink = new Writable({
-      write(chunk, _encoding, callback) {
-        chunks.push(chunk.toString('utf8'));
-        callback();
-      },
+  it('keeps strict login Origin validation rejecting cross-origin & missing-origin logins', async () => {
+    const app = createApp({
+      corsOrigin: 'http://localhost:3000',
+      totpEncryptionKey: TEST_TOTP_KEY,
     });
-    const testLogger = createLogger({ destination: sink });
-
-    const app = express();
-    app.use(createRequestLoggerMiddleware(testLogger));
-    app.post('/probe', (_req, res) => res.status(200).json({ ok: true }));
 
     await withServer(app, async (baseUrl) => {
-      await fetch(`${baseUrl}/probe`, {
-        method: 'POST',
-        headers: {
-          'x-csrf-token': 'super-secret-csrf-nonce-do-not-log',
-          authorization: 'Bearer super-secret-bearer',
-        },
-      });
+      for (const headers of [
+        { 'content-type': 'application/json', origin: 'https://evil.example' },
+        { 'content-type': 'application/json' },
+        { 'content-type': 'application/json', origin: 'null' },
+        { 'content-type': 'application/json', referer: 'invalid-url' },
+      ] as Record<string, string>[]) {
+        const res = await fetch(`${baseUrl}/api/v1/auth/login`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ email: 'user@example.com', password: 'Password123!' }),
+        });
+        assert.equal(res.status, 403);
+        assert.equal(
+          ((await res.json()) as { error: { code: string } }).error.code,
+          'CSRF_INVALID'
+        );
+      }
     });
-
-    const combinedLogs = chunks.join('\n');
-    assert.equal(combinedLogs.includes('super-secret-csrf-nonce-do-not-log'), false);
-    assert.equal(combinedLogs.includes('super-secret-bearer'), false);
   });
 });

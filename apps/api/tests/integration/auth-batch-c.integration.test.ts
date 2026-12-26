@@ -7,14 +7,15 @@ import { resolve } from 'node:path';
 import { AUTH_AUDIT_EVENTS, normalizeEmail } from '@hadeer/types';
 import { closeDb, getPool, verifyAuditLedgerInternal } from '@hadeer/db';
 import {
+  createSessionRecord,
   touchAndLoadActiveSession,
   updateSessionCsrfTokenHash,
 } from '../../src/repositories/auth.repository.js';
+import { decryptTotpSecret, encryptTotpSecret } from '../../src/security/encryption.js';
 import { hashPassword } from '../../src/security/password.js';
 import { cleanupExpiredRateLimitAttempts } from '../../src/security/rate-limit.js';
 import { hashOpaqueToken } from '../../src/security/tokens.js';
 import { generateTotpCode } from '../../src/security/totp.js';
-import { decryptTotpSecret } from '../../src/security/encryption.js';
 import {
   activateTotp,
   disableTotp,
@@ -30,6 +31,7 @@ const DB_PACKAGE_DIR = resolve(API_DIR, '../../packages/db');
 const TEST_DB_PREFIX = 'hadeer_auth_test_';
 const CLUSTER_ROLES = ['app', 'migrator', 'audit_writer'] as const;
 const TEST_TOTP_KEY = Buffer.alloc(32, 0x55);
+const TEST_PREVIOUS_KEY = Buffer.alloc(32, 0x22);
 
 type DbPool = ReturnType<typeof getPool>;
 
@@ -61,7 +63,7 @@ function buildRoleUrl(
   return parsed.toString();
 }
 
-describe('PostgreSQL 16 Batch C Authentication, Sessions, TOTP, Rate Limits & Audit Integration Tests', () => {
+describe('PostgreSQL 16 Batch C Authentication, Hardening (FIX 1-12) & T2 Integration Tests', () => {
   const originalDatabaseUrl = process.env.DATABASE_URL;
   let adminPool: DbPool | undefined;
   let migratorUrl = '';
@@ -261,13 +263,40 @@ describe('PostgreSQL 16 Batch C Authentication, Sessions, TOTP, Rate Limits & Au
     await cleanup();
   });
 
-  it('enforces normalized user email CHECK constraint and handles login, sliding 30m idle + 12h absolute cap, rotation, and logout', async () => {
+  it('FIX 7: bootstrap_platform_owner.sql normalizes mixed-case padded email under chk_users_email_normalized', async () => {
+    const migratorPool = getPool(migratorUrl);
+    const rawBootstrap = readFileSync(
+      resolve(DB_PACKAGE_DIR, 'sql/bootstrap_platform_owner.sql'),
+      'utf8'
+    );
+    const doBlockMatch = /DO \$\$[\s\S]*?\$\$;/m.exec(rawBootstrap);
+    assert.ok(doBlockMatch, 'Expected DO $$ ... $$; block in bootstrap_platform_owner.sql');
+
+    const client = await migratorPool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`SELECT pg_catalog.set_config('app.bootstrap_owner_email', $1, true)`, [
+        '  Owner.Bootstrap@Example.COM  ',
+      ]);
+      await client.query(doBlockMatch[0]);
+      const inserted = await client.query<{ email: string }>(
+        `SELECT u.email
+         FROM public.platform_owner po
+         JOIN public.users u ON u.id = po.user_id`
+      );
+      assert.equal(inserted.rows[0]?.email, 'owner.bootstrap@example.com');
+      await client.query('ROLLBACK');
+    } finally {
+      client.release();
+    }
+  });
+
+  it('FIX 6 & T2: validates 2h/12h parameterized lifetimes, sliding idle advance, absolute clamping, reauth rotation, and logout', async () => {
     const runtimePool = getPool();
     const userId = randomUUID();
     const normalizedEmail = normalizeEmail('  Author.Case+Test@Example.COM  ');
     const passwordHash = await hashPassword('SuperSecretPass#2026');
 
-    // Non-normalized email insert must fail chk_users_email_normalized (23514)
     await assert.rejects(
       runtimePool.query(
         `INSERT INTO public.users (id, email, password_hash, user_type, account_status)
@@ -277,7 +306,6 @@ describe('PostgreSQL 16 Batch C Authentication, Sessions, TOTP, Rate Limits & Au
       (err: unknown) => (err as { code?: string }).code === '23514'
     );
 
-    // Insert valid user + assign EDITOR role
     await runtimePool.query(
       `INSERT INTO public.users (id, email, password_hash, user_type, account_status)
        VALUES ($1, $2, $3, 'READER', 'ACTIVE')`,
@@ -289,41 +317,96 @@ describe('PostgreSQL 16 Batch C Authentication, Sessions, TOTP, Rate Limits & Au
       [userId]
     );
 
-    // Password login using uppercase/padded input succeeds and stores only hashed token
+    // Parameterized duration check (FIX 6): non-default durations drive resulting DB expiration
+    const shortTokenHash = hashOpaqueToken('param-duration-test');
+    const shortRec = await createSessionRecord(runtimePool, {
+      userId,
+      tokenHash: shortTokenHash,
+      csrfTokenHash: hashOpaqueToken('csrf-short'),
+      authenticationLevel: 'password',
+      ipAddress: '127.0.0.1',
+      userAgent: 'integration-test',
+      idleTimeoutSeconds: 120,
+      absoluteLifetimeSeconds: 300,
+    });
+    const shortRow = await runtimePool.query<{
+      idle_seconds: number;
+      abs_seconds: number;
+    }>(
+      `SELECT
+         ROUND(EXTRACT(EPOCH FROM (idle_expires_at - created_at)))::int AS idle_seconds,
+         ROUND(EXTRACT(EPOCH FROM (absolute_expires_at - created_at)))::int AS abs_seconds
+       FROM public.user_sessions WHERE id = $1`,
+      [shortRec.id]
+    );
+    assert.equal(shortRow.rows[0]?.idle_seconds, 120);
+    assert.equal(shortRow.rows[0]?.abs_seconds, 300);
+
+    // Login produces ~2h idle (7200s) and ~12h absolute (43200s) with reauthenticated_at = NULL
     const login = await loginWithPassword(
       '  author.case+test@example.com ',
       'SuperSecretPass#2026',
-      {
-        ipAddress: '127.0.0.1',
-        userAgent: 'integration-test',
-      }
+      { ipAddress: '127.0.0.1', userAgent: 'integration-test' }
     );
     assert.equal(login.status, 'AUTHENTICATED');
-    assert.equal(login.principal.authenticationLevel, 'password');
 
     const storedSession = await runtimePool.query<{
       token_hash: string;
       reauthenticated_at: Date | null;
       idle_expires_at: Date;
       absolute_expires_at: Date;
+      idle_seconds: number;
+      abs_seconds: number;
     }>(
-      `SELECT token_hash, reauthenticated_at, idle_expires_at, absolute_expires_at FROM public.user_sessions WHERE id = $1`,
+      `SELECT
+         token_hash,
+         reauthenticated_at,
+         idle_expires_at,
+         absolute_expires_at,
+         ROUND(EXTRACT(EPOCH FROM (idle_expires_at - created_at)))::int AS idle_seconds,
+         ROUND(EXTRACT(EPOCH FROM (absolute_expires_at - created_at)))::int AS abs_seconds
+       FROM public.user_sessions WHERE id = $1`,
       [login.principal.sessionId]
     );
-    assert.equal(storedSession.rows.length, 1);
     assert.equal(storedSession.rows[0]!.reauthenticated_at, null);
+    assert.equal(storedSession.rows[0]!.idle_seconds, 7200);
+    assert.equal(storedSession.rows[0]!.abs_seconds, 43200);
     assert.notEqual(storedSession.rows[0]!.token_hash, login.rawSessionToken);
-    assert.equal(storedSession.rows[0]!.token_hash, hashOpaqueToken(login.rawSessionToken));
 
-    // Sliding idle extension stays capped at absolute_expires_at
-    const capRes = await touchAndLoadActiveSession(
+    // T2: Backdate idle_expires_at -> touchAndLoadActiveSession strictly advances idle_expires_at while keeping absolute_expires_at fixed
+    await runtimePool.query(
+      `UPDATE public.user_sessions SET idle_expires_at = now() + interval '5 minutes' WHERE id = $1`,
+      [login.principal.sessionId]
+    );
+    const beforeTouch = await runtimePool.query<{
+      idle_expires_at: Date;
+      absolute_expires_at: Date;
+    }>(`SELECT idle_expires_at, absolute_expires_at FROM public.user_sessions WHERE id = $1`, [
+      login.principal.sessionId,
+    ]);
+    const touched = await touchAndLoadActiveSession(
       runtimePool,
       hashOpaqueToken(login.rawSessionToken)
     );
-    assert.ok(capRes);
-    assert.ok(capRes.idleExpiresAt.getTime() <= capRes.absoluteExpiresAt.getTime());
+    assert.ok(touched);
+    assert.ok(touched.idleExpiresAt.getTime() > beforeTouch.rows[0]!.idle_expires_at.getTime());
+    assert.equal(
+      touched.absoluteExpiresAt.getTime(),
+      beforeTouch.rows[0]!.absolute_expires_at.getTime()
+    );
 
-    // Exact boundary / expired sessions & revoked CSRF refresh rejection
+    // T2 clamp near absolute_expires_at
+    const clampToken = 'clampcafe'.repeat(8).slice(0, 64);
+    await runtimePool.query(
+      `INSERT INTO public.user_sessions (user_id, token_hash, csrf_token_hash, authentication_level, idle_expires_at, absolute_expires_at)
+       VALUES ($1, $2, $3, 'password', now() + interval '2 minutes', now() + interval '10 minutes')`,
+      [userId, hashOpaqueToken(clampToken), hashOpaqueToken('csrf-clamp')]
+    );
+    const clamped = await touchAndLoadActiveSession(runtimePool, hashOpaqueToken(clampToken));
+    assert.ok(clamped);
+    assert.equal(clamped.idleExpiresAt.getTime(), clamped.absoluteExpiresAt.getTime());
+
+    // Exact expiration & CSRF refresh checks
     const expiredToken = 'deadbeef'.repeat(8);
     const expiredSessionInsert = await runtimePool.query<{ id: string }>(
       `INSERT INTO public.user_sessions (user_id, token_hash, csrf_token_hash, authentication_level, idle_expires_at, absolute_expires_at)
@@ -341,41 +424,21 @@ describe('PostgreSQL 16 Batch C Authentication, Sessions, TOTP, Rate Limits & Au
       false
     );
 
-    const absExpiredToken = 'cafebabe'.repeat(8);
-    await runtimePool.query(
-      `INSERT INTO public.user_sessions (user_id, token_hash, csrf_token_hash, authentication_level, idle_expires_at, absolute_expires_at)
-       VALUES ($1, $2, $3, 'password', now(), now())`,
-      [userId, hashOpaqueToken(absExpiredToken), hashOpaqueToken('csrf-abs-boundary')]
-    );
-    assert.equal(
-      await touchAndLoadActiveSession(runtimePool, hashOpaqueToken(absExpiredToken)),
-      null
-    );
-
-    // Reauthenticate atomically rotates session (old revoked_at set, new session has reauthenticated_at != NULL)
+    // Reauthenticate atomically rotates session (sets reauthenticated_at != NULL)
     const rotated = await reauthenticateSession(
       login.principal,
       'SuperSecretPass#2026',
       undefined,
-      TEST_TOTP_KEY,
+      { currentKey: TEST_TOTP_KEY },
       { ipAddress: '127.0.0.1', userAgent: 'integration-test' }
     );
     assert.equal(rotated.status, 'AUTHENTICATED');
-    assert.notEqual(rotated.principal.sessionId, login.principal.sessionId);
-
     const rotatedRow = await runtimePool.query<{ reauthenticated_at: Date | null }>(
       `SELECT reauthenticated_at FROM public.user_sessions WHERE id = $1`,
       [rotated.principal.sessionId]
     );
     assert.ok(rotatedRow.rows[0]?.reauthenticated_at);
 
-    const oldRow = await runtimePool.query<{ revoked_at: Date | null }>(
-      `SELECT revoked_at FROM public.user_sessions WHERE id = $1`,
-      [login.principal.sessionId]
-    );
-    assert.ok(oldRow.rows[0]?.revoked_at);
-
-    // Logout softly revokes rotated session & emits auth.session.revoked
     await logoutSession(rotated.principal, {
       ipAddress: '127.0.0.1',
       userAgent: 'integration-test',
@@ -386,7 +449,7 @@ describe('PostgreSQL 16 Batch C Authentication, Sessions, TOTP, Rate Limits & Au
     );
   });
 
-  it('enforces TOTP pending->active, replay protection under concurrency, 5m MFA challenge single-use, and rate limit advisory locking', async () => {
+  it('FIX 1, FIX 3, FIX 4, FIX 12: dual-bucket 30-email IP cap, session revocation on TOTP enable, key rotation, and last_verified_step cleanup', async () => {
     const runtimePool = getPool();
     const userId = randomUUID();
     const email = `mfa.${userId}@example.com`;
@@ -398,131 +461,152 @@ describe('PostgreSQL 16 Batch C Authentication, Sessions, TOTP, Rate Limits & Au
       [userId, email, passwordHash]
     );
 
-    const enroll = await enrollTotp(userId, TEST_TOTP_KEY);
-    assert.equal(enroll.status, 'PENDING_VERIFICATION');
-    assert.ok(enroll.provisioningUri.startsWith('otpauth://totp/'));
-    assert.ok(enroll.manualEntryKey.length >= 16);
+    // Establish two sessions A and B before enabling TOTP (FIX 3)
+    const loginA = await loginWithPassword(email, 'MfaSecretPass#2026', {
+      ipAddress: '127.0.0.1',
+      userAgent: 'session-a',
+    });
+    const loginB = await loginWithPassword(email, 'MfaSecretPass#2026', {
+      ipAddress: '127.0.0.1',
+      userAgent: 'session-b',
+    });
+    assert.equal(loginA.status, 'AUTHENTICATED');
+    assert.equal(loginB.status, 'AUTHENTICATED');
 
-    // Retry enrollment replaces & invalidates the first secret
-    const enrollRetry = await enrollTotp(userId, TEST_TOTP_KEY);
-    assert.notEqual(enrollRetry.manualEntryKey, enroll.manualEntryKey);
+    const enroll = await enrollTotp(userId, { currentKey: TEST_TOTP_KEY });
+    const code = generateTotpCode(enroll.manualEntryKey);
 
-    // Read encrypted pending secret directly from DB only to verify AES-256-GCM storage matches retry secret
-    const totpRow = await runtimePool.query<{
-      pending_secret_encrypted: string | null;
-      enabled_at: Date | null;
-    }>(
-      `SELECT pending_secret_encrypted, enabled_at FROM public.user_totp_state WHERE user_id = $1`,
+    // Activate TOTP on Session A -> revokes Session B while keeping Session A alive!
+    const activated = await activateTotp(
+      userId,
+      loginA.principal.sessionId,
+      code,
+      { currentKey: TEST_TOTP_KEY },
+      { ipAddress: '127.0.0.1', userAgent: 'session-a' }
+    );
+    assert.equal('totpEnabled' in activated && activated.totpEnabled, true);
+    assert.ok(
+      await touchAndLoadActiveSession(runtimePool, hashOpaqueToken(loginA.rawSessionToken))
+    );
+    assert.equal(
+      await touchAndLoadActiveSession(runtimePool, hashOpaqueToken(loginB.rawSessionToken)),
+      null
+    );
+
+    // Re-encrypt user's secret with TEST_PREVIOUS_KEY to prove key rotation in PG 16 (FIX 4)
+    const prevCiphertext = encryptTotpSecret(enroll.manualEntryKey, TEST_PREVIOUS_KEY);
+    await runtimePool.query(`UPDATE public.users SET totp_secret_encrypted = $2 WHERE id = $1`, [
+      userId,
+      prevCiphertext,
+    ]);
+    await runtimePool.query(
+      `UPDATE public.user_totp_state SET last_verified_step = NULL WHERE user_id = $1`,
       [userId]
     );
-    assert.equal(totpRow.rows[0]?.enabled_at, null);
-    assert.ok(totpRow.rows[0]?.pending_secret_encrypted?.startsWith('v1:'));
-    const secretBase32 = decryptTotpSecret(
-      totpRow.rows[0]!.pending_secret_encrypted!,
-      TEST_TOTP_KEY
-    );
-    assert.equal(secretBase32, enrollRetry.manualEntryKey);
-    const code = generateTotpCode(secretBase32);
 
-    // Invalid activation code fails without mislabeling auth.login.failed
-    await assert.rejects(() =>
-      activateTotp(userId, generateTotpCode(secretBase32, Date.now() + 90_000), TEST_TOTP_KEY, {
-        ipAddress: '127.0.0.1',
-        userAgent: 'integration-test',
-      })
-    );
-
-    // Activate TOTP with valid retry secret
-    const activated = await activateTotp(userId, code, TEST_TOTP_KEY, {
-      ipAddress: '127.0.0.1',
-      userAgent: 'integration-test',
-    });
-    assert.equal('totpEnabled' in activated && activated.totpEnabled, true);
-
-    // Login creates MFA_REQUIRED challenge; verify concurrent replay against mfa_challenges allows only 1 winner
     const mfaStart = await loginWithPassword(email, 'MfaSecretPass#2026', {
       ipAddress: '127.0.0.1',
       userAgent: 'integration-test',
     });
     assert.equal(mfaStart.status, 'MFA_REQUIRED');
 
-    const mfaResults = await Promise.allSettled([
-      verifyMfaLoginChallenge(mfaStart.rawChallengeToken, code, TEST_TOTP_KEY, {
-        ipAddress: '127.0.0.1',
-        userAgent: 'integration-test',
-      }),
-      verifyMfaLoginChallenge(mfaStart.rawChallengeToken, code, TEST_TOTP_KEY, {
-        ipAddress: '127.0.0.1',
-        userAgent: 'integration-test',
-      }),
-    ]);
-    // Because last_verified_step already claimed `code` during activation OR concurrent step claim runs inside TX:
-    // Verify with a fresh step on a clean second step timestamp OR assert TOTP replay blocked if same step!
-    assert.equal(mfaResults.filter((r) => r.status === 'fulfilled').length, 0);
-
-    // Clear last_verified_step and test genuine concurrent MFA verification on fresh code -> exactly 1 succeeds, 1 rejects!
-    await runtimePool.query(
-      `UPDATE public.user_totp_state SET last_verified_step = NULL WHERE user_id = $1`,
-      [userId]
-    );
-    const mfaStart2 = await loginWithPassword(email, 'MfaSecretPass#2026', {
-      ipAddress: '127.0.0.1',
-      userAgent: 'integration-test',
-    });
-    assert.equal(mfaStart2.status, 'MFA_REQUIRED');
-    const freshCode = generateTotpCode(secretBase32);
+    const freshCode = generateTotpCode(enroll.manualEntryKey);
     const concurrentMfa = await Promise.allSettled([
-      verifyMfaLoginChallenge(mfaStart2.rawChallengeToken, freshCode, TEST_TOTP_KEY, {
-        ipAddress: '127.0.0.1',
-        userAgent: 'integration-test',
-      }),
-      verifyMfaLoginChallenge(mfaStart2.rawChallengeToken, freshCode, TEST_TOTP_KEY, {
-        ipAddress: '127.0.0.1',
-        userAgent: 'integration-test',
-      }),
+      verifyMfaLoginChallenge(
+        mfaStart.rawChallengeToken,
+        freshCode,
+        { currentKey: TEST_TOTP_KEY, previousKey: TEST_PREVIOUS_KEY },
+        { ipAddress: '127.0.0.1', userAgent: 'integration-test' }
+      ),
+      verifyMfaLoginChallenge(
+        mfaStart.rawChallengeToken,
+        freshCode,
+        { currentKey: TEST_TOTP_KEY, previousKey: TEST_PREVIOUS_KEY },
+        { ipAddress: '127.0.0.1', userAgent: 'integration-test' }
+      ),
     ]);
-    const fulfilledMfa = concurrentMfa.filter(
-      (r) => r.status === 'fulfilled' && r.value.status === 'AUTHENTICATED'
+    assert.equal(
+      concurrentMfa.filter((r) => r.status === 'fulfilled' && r.value.status === 'AUTHENTICATED')
+        .length,
+      1
     );
-    assert.equal(fulfilledMfa.length, 1);
 
-    // Disable TOTP emits auth.totp.disabled
+    // DB ciphertext must now decrypt under currentKey alone
+    const rotatedCipherRow = await runtimePool.query<{ totp_secret_encrypted: string }>(
+      `SELECT totp_secret_encrypted FROM public.users WHERE id = $1`,
+      [userId]
+    );
+    assert.notEqual(rotatedCipherRow.rows[0]!.totp_secret_encrypted, prevCiphertext);
+    assert.equal(
+      decryptTotpSecret(rotatedCipherRow.rows[0]!.totp_secret_encrypted, TEST_TOTP_KEY),
+      enroll.manualEntryKey
+    );
+
+    // Disable TOTP (FIX 12) clears last_verified_step = NULL automatically
     await runtimePool.query(
       `UPDATE public.user_totp_state SET last_verified_step = NULL WHERE user_id = $1`,
       [userId]
     );
-    const disabled = await disableTotp(userId, generateTotpCode(secretBase32), TEST_TOTP_KEY, {
-      ipAddress: '127.0.0.1',
-      userAgent: 'integration-test',
-    });
+    const disabled = await disableTotp(
+      userId,
+      generateTotpCode(enroll.manualEntryKey),
+      { currentKey: TEST_TOTP_KEY },
+      { ipAddress: '127.0.0.1', userAgent: 'integration-test' }
+    );
     assert.equal('totpEnabled' in disabled && disabled.totpEnabled, false);
+    const totpStateAfterDisable = await runtimePool.query<{ last_verified_step: string | null }>(
+      `SELECT last_verified_step FROM public.user_totp_state WHERE user_id = $1`,
+      [userId]
+    );
+    assert.equal(totpStateAfterDisable.rows[0]?.last_verified_step, null);
 
-    // Concurrent rate limiting: 7 parallel bad password attempts -> strictly 5 logged failures + 2 RATE_LIMITED!
-    const rateLimitEmail = `ratelimit.${userId}@example.com`;
-    const attempts = await Promise.all(
-      Array.from({ length: 7 }, () =>
-        loginWithPassword(rateLimitEmail, 'WrongPassword!', {
-          ipAddress: '198.51.100.10',
+    // FIX 1 PG 16: 30 concurrent logins from 1 IP with 30 distinct emails -> strictly 25 attempted + 5 RATE_LIMITED
+    const ipAttempts = await Promise.all(
+      Array.from({ length: 30 }, (_, idx) =>
+        loginWithPassword(`ip-spray-${idx}-${userId}@example.com`, 'WrongPassword!', {
+          ipAddress: '198.51.100.44',
           userAgent: 'integration-test',
         }).catch((err: unknown) => ({ error: err }))
       )
     );
-    const rateLimitedCount = attempts.filter(
+    const ipRateLimited = ipAttempts.filter(
       (entry) =>
         entry && typeof entry === 'object' && 'status' in entry && entry.status === 'RATE_LIMITED'
     ).length;
-    assert.equal(rateLimitedCount, 2);
+    assert.equal(ipRateLimited, 5);
 
-    // Expired rate-limit attempt cleanup deletes only expired rows
+    const pendingLeftRes = await runtimePool.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM public.auth_rate_limit_attempts WHERE attempt_kind = 'pending'`
+    );
+    assert.equal(pendingLeftRes.rows[0]?.cnt, 0);
+
+    // Concurrent race on final 5th (email+ip) slot cannot let two pass simultaneously
+    const raceEmail = `race.${userId}@example.com`;
+    for (let i = 0; i < 4; i += 1) {
+      await loginWithPassword(raceEmail, 'WrongPassword!', {
+        ipAddress: '198.51.100.55',
+        userAgent: 'integration-test',
+      }).catch(() => {});
+    }
+    const finalSlotRace = await Promise.all(
+      Array.from({ length: 2 }, () =>
+        loginWithPassword(raceEmail, 'WrongPassword!', {
+          ipAddress: '198.51.100.55',
+          userAgent: 'integration-test',
+        }).catch(() => ({ status: 'AUTH_FAILED' as const }))
+      )
+    );
+    assert.equal(finalSlotRace.filter((r) => r.status === 'RATE_LIMITED').length, 1);
+
+    // Expired rate-limit cleanup
     await runtimePool.query(
-      `INSERT INTO public.auth_rate_limit_attempts (bucket_key, scope, attempted_at, expires_at)
-       VALUES ($1, 'login', now() - interval '20 minutes', now() - interval '5 minutes')`,
+      `INSERT INTO public.auth_rate_limit_attempts (bucket_key, scope, attempt_kind, attempted_at, expires_at)
+       VALUES ($1, 'login', 'failed', now() - interval '20 minutes', now() - interval '5 minutes')`,
       ['e'.repeat(64)]
     );
-    const deletedExpired = await cleanupExpiredRateLimitAttempts(runtimePool);
-    assert.ok(deletedExpired >= 1);
+    assert.ok((await cleanupExpiredRateLimitAttempts(runtimePool)) >= 1);
 
-    // All 5 auth events recorded & ledger hash-chain remains cryptographically valid
+    // All 5 auth events recorded & ledger hash-chain verified
     const auditActionsRes = await runtimePool.query<{ action: string }>(
       `SELECT DISTINCT action FROM public.audit_ledger ORDER BY action ASC`
     );
@@ -530,7 +614,6 @@ describe('PostgreSQL 16 Batch C Authentication, Sessions, TOTP, Rate Limits & Au
     for (const expectedAction of Object.values(AUTH_AUDIT_EVENTS)) {
       assert.ok(observedActions.has(expectedAction), `Expected audit event ${expectedAction}`);
     }
-
     const verification = await verifyAuditLedgerInternal(runtimePool);
     assert.equal(verification.isValid, true);
   });

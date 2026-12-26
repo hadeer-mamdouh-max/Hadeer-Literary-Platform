@@ -1,6 +1,6 @@
 /**
  * @file apps/api/src/services/auth.service.ts
- * Authentication business orchestration, transaction boundaries, and security audit attribution.
+ * Authentication business orchestration, non-blocking Argon2 settlement, key rotation, and audit attribution.
  */
 
 import { appendAuditEvent, getPool } from '@hadeer/db';
@@ -11,14 +11,14 @@ import {
   type AuthTotpEnrollResponse,
   type Capability,
 } from '@hadeer/types';
-import { AppError } from '../errors/app-error.js';
-import { withTransaction, type TxClient } from '../transaction.js';
+import { resolveCapabilitiesForRoles } from '../auth/capabilities.js';
 import {
   MFA_CHALLENGE_LIFETIME_SECONDS,
   SESSION_ABSOLUTE_LIFETIME_SECONDS,
 } from '../auth/cookies.js';
+import { AppError } from '../errors/app-error.js';
+import { logger, serializeSafeError } from '../logger.js';
 import { issueCsrfToken } from '../middleware/csrf.js';
-import { resolveCapabilitiesForRoles } from '../auth/capabilities.js';
 import {
   activateTotpForUser,
   claimTotpStepIfUnreplayed,
@@ -31,22 +31,33 @@ import {
   findMfaChallengeByTokenHash,
   findUserTotpState,
   resolveAuditActorType,
+  revokeOtherActiveUserSessions,
   revokeSessionById,
   tryAcquireTotpEnrollmentLock,
+  updateActiveTotpSecretEncrypted,
   updateSessionCsrfTokenHash,
   updateUserLastLoginAt,
   upsertPendingTotpEnrollment,
   type AuthUserRow,
 } from '../repositories/auth.repository.js';
-import { decryptTotpSecret, encryptTotpSecret } from '../security/encryption.js';
-import { runDummyPasswordVerification, verifyPassword } from '../security/password.js';
-import { executeRateLimitedAuth } from '../security/rate-limit.js';
+import {
+  decryptTotpSecretWithKeyRing,
+  encryptTotpSecret,
+  type TotpKeyRing,
+} from '../security/encryption.js';
+import { passwordVerifier } from '../security/password.js';
+import {
+  executeRateLimitedAuth,
+  executeReservedRateLimitedWork,
+  runWithArgon2Semaphore,
+} from '../security/rate-limit.js';
 import { generateOpaqueToken, hashOpaqueToken } from '../security/tokens.js';
 import {
   buildTotpProvisioningUri,
   generateTotpSecretBase32,
   verifyTotpCode,
 } from '../security/totp.js';
+import { withTransaction, type TxClient } from '../transaction.js';
 
 export interface RequestNetworkMetadata {
   readonly ipAddress: string;
@@ -180,6 +191,21 @@ async function establishAuthenticatedSessionInTx(
   };
 }
 
+function logSafeTotpDecryptError(userId: string, err: unknown): void {
+  logger.error(
+    {
+      err: serializeSafeError(err),
+      userId,
+    },
+    'TOTP secret decryption failed across all configured keys'
+  );
+}
+
+interface PasswordVerificationState {
+  readonly user: AuthUserRow | null;
+  readonly passwordVerified: boolean;
+}
+
 export async function loginWithPassword(
   rawEmail: string,
   password: string,
@@ -192,29 +218,47 @@ export async function loginWithPassword(
     throw new AppError('VALIDATION_ERROR', 400, 'Invalid email format.');
   }
 
-  const rateLimitedOutcome = await executeRateLimitedAuth<LoginServiceResult>({
-    scope: 'login',
-    normalizedIdentifier: normalizedEmail,
-    sourceIp: meta.ipAddress,
-    attempt: async (tx) => {
+  const rateLimitedOutcome = await executeReservedRateLimitedWork<
+    PasswordVerificationState,
+    LoginServiceResult
+  >({
+    buckets: [
+      { scope: 'login', normalizedIdentifier: normalizedEmail, sourceIp: meta.ipAddress },
+      { scope: 'login_ip', normalizedIdentifier: '', sourceIp: meta.ipAddress },
+    ],
+    prepareInReservationTx: async (tx) => {
       const user = await findAuthUserByEmail(tx, normalizedEmail);
-
-      if (!user || !user.passwordHash) {
-        await runDummyPasswordVerification(password);
+      return { user, passwordVerified: false };
+    },
+    afterReserve: async (prepared) => {
+      const verified = await runWithArgon2Semaphore(async () => {
+        if (!prepared.user || !prepared.user.passwordHash) {
+          await passwordVerifier.runDummyPasswordVerification(password);
+          return false;
+        }
+        return passwordVerifier.verifyPassword(password, prepared.user.passwordHash);
+      });
+      return {
+        user: prepared.user,
+        passwordVerified: verified,
+      };
+    },
+    settleInTx: async (tx, state) => {
+      if (!state.user || !state.user.passwordHash) {
         return {
           outcome: 'failure',
           errorCode: 'AUTHENTICATION_FAILED',
           statusCode: 401,
           errorMessage: 'Invalid email or password.',
           auditInput: {
-            actorUserId: user?.id ?? null,
-            actorType: resolveAuditActorType(user),
+            actorUserId: state.user?.id ?? null,
+            actorType: resolveAuditActorType(state.user),
             action: AUTH_AUDIT_EVENTS.LOGIN_FAILED,
-            entityType: user ? 'user' : 'auth_login',
-            entityId: user?.id ?? 'unknown',
+            entityType: state.user ? 'user' : 'auth_login',
+            entityId: state.user?.id ?? 'unknown',
             payloadSnapshot: {
               stage: 'password',
-              reason: user ? 'password_not_configured' : 'unknown_account',
+              reason: state.user ? 'password_not_configured' : 'unknown_account',
             },
             ipAddress: meta.ipAddress,
             userAgent: meta.userAgent,
@@ -222,24 +266,24 @@ export async function loginWithPassword(
         };
       }
 
-      const passwordValid = await verifyPassword(password, user.passwordHash);
-      const isEligible = user.accountStatus === 'ACTIVE';
+      const freshUser = (await findAuthUserById(tx, state.user.id)) ?? state.user;
+      const isEligible = freshUser.accountStatus === 'ACTIVE';
 
-      if (!passwordValid || !isEligible) {
+      if (!state.passwordVerified || !isEligible) {
         return {
           outcome: 'failure',
           errorCode: 'AUTHENTICATION_FAILED',
           statusCode: 401,
           errorMessage: 'Invalid email or password.',
           auditInput: {
-            actorUserId: user.id,
-            actorType: resolveAuditActorType(user),
+            actorUserId: freshUser.id,
+            actorType: resolveAuditActorType(freshUser),
             action: AUTH_AUDIT_EVENTS.LOGIN_FAILED,
             entityType: 'user',
-            entityId: user.id,
+            entityId: freshUser.id,
             payloadSnapshot: {
               stage: 'password',
-              reason: !passwordValid ? 'invalid_password' : 'ineligible_account',
+              reason: !state.passwordVerified ? 'invalid_password' : 'ineligible_account',
             },
             ipAddress: meta.ipAddress,
             userAgent: meta.userAgent,
@@ -247,13 +291,13 @@ export async function loginWithPassword(
         };
       }
 
-      if (user.totpSecretEncrypted !== null) {
+      if (freshUser.totpSecretEncrypted !== null) {
         const rawChallengeToken = generateOpaqueToken();
         const challengeTokenHash = hashOpaqueToken(rawChallengeToken);
         const csrf = issueCsrfToken(MFA_CHALLENGE_LIFETIME_SECONDS * 1000);
 
         const challenge = await createMfaChallengeRecord(tx, {
-          userId: user.id,
+          userId: freshUser.id,
           tokenHash: challengeTokenHash,
           ipAddress: meta.ipAddress,
           userAgent: meta.userAgent,
@@ -270,7 +314,7 @@ export async function loginWithPassword(
         };
       }
 
-      const established = await establishAuthenticatedSessionInTx(tx, user, 'password', meta);
+      const established = await establishAuthenticatedSessionInTx(tx, freshUser, 'password', meta);
       return {
         outcome: 'success',
         data: {
@@ -298,7 +342,7 @@ export async function loginWithPassword(
 export async function verifyMfaLoginChallenge(
   rawChallengeToken: string | undefined,
   code: string,
-  totpEncryptionKey: Buffer,
+  totpKeyRing: TotpKeyRing,
   meta: RequestNetworkMetadata
 ): Promise<MfaVerifyServiceResult> {
   if (!rawChallengeToken || rawChallengeToken.trim().length === 0) {
@@ -369,8 +413,34 @@ export async function verifyMfaLoginChallenge(
         };
       }
 
-      const secret = decryptTotpSecret(user.totpSecretEncrypted, totpEncryptionKey);
-      const matchedStep = verifyTotpCode(secret, code);
+      let decrypted: { plaintext: string; usedPreviousKey: boolean };
+      try {
+        decrypted = decryptTotpSecretWithKeyRing(user.totpSecretEncrypted, totpKeyRing);
+      } catch (err) {
+        logSafeTotpDecryptError(user.id, err);
+        return {
+          outcome: 'failure',
+          errorCode: 'MFA_UNAVAILABLE',
+          statusCode: 503,
+          errorMessage: 'Multi-factor authentication is temporarily unavailable.',
+          recordFailedAttempt: false,
+          auditInput: {
+            actorUserId: user.id,
+            actorType: resolveAuditActorType(user),
+            action: AUTH_AUDIT_EVENTS.LOGIN_FAILED,
+            entityType: 'mfa_challenge',
+            entityId: challenge.id,
+            payloadSnapshot: {
+              stage: 'mfa_totp',
+              reason: 'totp_decrypt_failed',
+            },
+            ipAddress: meta.ipAddress,
+            userAgent: meta.userAgent,
+          },
+        };
+      }
+
+      const matchedStep = verifyTotpCode(decrypted.plaintext, code);
       if (matchedStep === null) {
         return {
           outcome: 'failure',
@@ -439,6 +509,11 @@ export async function verifyMfaLoginChallenge(
         };
       }
 
+      if (decrypted.usedPreviousKey) {
+        const reencrypted = encryptTotpSecret(decrypted.plaintext, totpKeyRing.currentKey);
+        await updateActiveTotpSecretEncrypted(tx, user.id, reencrypted);
+      }
+
       const established = await establishAuthenticatedSessionInTx(tx, user, 'mfa', meta);
       return {
         outcome: 'success',
@@ -466,7 +541,7 @@ export async function verifyMfaLoginChallenge(
 
 export async function enrollTotp(
   userId: string,
-  totpEncryptionKey: Buffer
+  totpKeyRing: TotpKeyRing
 ): Promise<AuthTotpEnrollResponse> {
   return withTransaction(async (tx) => {
     const lockAcquired = await tryAcquireTotpEnrollmentLock(tx, userId);
@@ -492,7 +567,7 @@ export async function enrollTotp(
     }
 
     const secretBase32 = generateTotpSecretBase32();
-    const pendingEncrypted = encryptTotpSecret(secretBase32, totpEncryptionKey);
+    const pendingEncrypted = encryptTotpSecret(secretBase32, totpKeyRing.currentKey);
     const stored = await upsertPendingTotpEnrollment(tx, user.id, pendingEncrypted);
     const provisioningUri = buildTotpProvisioningUri({
       issuer: 'Hadeer Literary Platform',
@@ -511,8 +586,9 @@ export async function enrollTotp(
 
 export async function activateTotp(
   userId: string,
+  currentSessionId: string,
   code: string,
-  totpEncryptionKey: Buffer,
+  totpKeyRing: TotpKeyRing,
   meta: RequestNetworkMetadata
 ): Promise<{ totpEnabled: true } | { status: 'RATE_LIMITED'; retryAfterSeconds: number }> {
   const rateLimitedOutcome = await executeRateLimitedAuth<{ totpEnabled: true }>({
@@ -547,7 +623,23 @@ export async function activateTotp(
         };
       }
 
-      const pendingSecret = decryptTotpSecret(state.pendingSecretEncrypted, totpEncryptionKey);
+      let pendingSecret: string;
+      try {
+        pendingSecret = decryptTotpSecretWithKeyRing(
+          state.pendingSecretEncrypted,
+          totpKeyRing
+        ).plaintext;
+      } catch (err) {
+        logSafeTotpDecryptError(user.id, err);
+        return {
+          outcome: 'failure',
+          errorCode: 'MFA_UNAVAILABLE',
+          statusCode: 503,
+          errorMessage: 'Multi-factor authentication is temporarily unavailable.',
+          recordFailedAttempt: false,
+        };
+      }
+
       const matchedStep = verifyTotpCode(pendingSecret, code);
       if (matchedStep === null) {
         return {
@@ -567,12 +659,13 @@ export async function activateTotp(
         };
       }
 
-      const activeEncrypted = encryptTotpSecret(pendingSecret, totpEncryptionKey);
+      const activeEncrypted = encryptTotpSecret(pendingSecret, totpKeyRing.currentKey);
       await activateTotpForUser(tx, user.id, activeEncrypted, matchedStep);
 
+      const actorType = resolveAuditActorType(user);
       await appendAuditEvent(tx, {
         actorUserId: user.id,
-        actorType: resolveAuditActorType(user),
+        actorType,
         action: AUTH_AUDIT_EVENTS.TOTP_ENABLED,
         entityType: 'user',
         entityId: user.id,
@@ -580,6 +673,22 @@ export async function activateTotp(
         ipAddress: meta.ipAddress,
         userAgent: meta.userAgent,
       });
+
+      const revokedSessionIds = await revokeOtherActiveUserSessions(tx, user.id, currentSessionId);
+      for (const revokedSessionId of revokedSessionIds) {
+        await appendAuditEvent(tx, {
+          actorUserId: user.id,
+          actorType,
+          action: AUTH_AUDIT_EVENTS.SESSION_REVOKED,
+          entityType: 'user_session',
+          entityId: revokedSessionId,
+          payloadSnapshot: {
+            reason: 'totp_enabled',
+          },
+          ipAddress: meta.ipAddress,
+          userAgent: meta.userAgent,
+        });
+      }
 
       return {
         outcome: 'success',
@@ -601,7 +710,7 @@ export async function activateTotp(
 export async function disableTotp(
   userId: string,
   code: string,
-  totpEncryptionKey: Buffer,
+  totpKeyRing: TotpKeyRing,
   meta: RequestNetworkMetadata
 ): Promise<{ totpEnabled: false } | { status: 'RATE_LIMITED'; retryAfterSeconds: number }> {
   const rateLimitedOutcome = await executeRateLimitedAuth<{ totpEnabled: false }>({
@@ -618,7 +727,23 @@ export async function disableTotp(
         throw new AppError('TOTP_NOT_ENABLED', 400, 'Two-factor authentication is not enabled.');
       }
 
-      const activeSecret = decryptTotpSecret(user.totpSecretEncrypted, totpEncryptionKey);
+      let activeSecret: string;
+      try {
+        activeSecret = decryptTotpSecretWithKeyRing(
+          user.totpSecretEncrypted,
+          totpKeyRing
+        ).plaintext;
+      } catch (err) {
+        logSafeTotpDecryptError(user.id, err);
+        return {
+          outcome: 'failure',
+          errorCode: 'MFA_UNAVAILABLE',
+          statusCode: 503,
+          errorMessage: 'Multi-factor authentication is temporarily unavailable.',
+          recordFailedAttempt: false,
+        };
+      }
+
       const matchedStep = verifyTotpCode(activeSecret, code);
       if (matchedStep === null) {
         return {
@@ -670,16 +795,20 @@ export async function disableTotp(
 }
 
 export async function logoutSession(
-  principal: AuthenticatedPrincipal,
+  principal: AuthenticatedPrincipal | null,
   meta: RequestNetworkMetadata
 ): Promise<void> {
+  if (!principal) {
+    return;
+  }
+
   await withTransaction(async (tx) => {
-    const user = await findAuthUserById(tx, principal.userId);
     const revoked = await revokeSessionById(tx, principal.sessionId);
     if (!revoked) {
-      throw new AppError('UNAUTHORIZED', 401, 'Session is already revoked or invalid.');
+      return;
     }
 
+    const user = await findAuthUserById(tx, principal.userId);
     await appendAuditEvent(tx, {
       actorUserId: principal.userId,
       actorType: resolveAuditActorType(user),
@@ -699,15 +828,39 @@ export async function reauthenticateSession(
   principal: AuthenticatedPrincipal,
   password: string,
   code: string | undefined,
-  totpEncryptionKey: Buffer,
+  totpKeyRing: TotpKeyRing,
   meta: RequestNetworkMetadata
 ): Promise<ReauthenticateServiceResult> {
-  const rateLimitedOutcome = await executeRateLimitedAuth<ReauthenticateServiceResult>({
-    scope: 'totp',
-    normalizedIdentifier: `reauth:${principal.userId}`,
-    sourceIp: meta.ipAddress,
-    attempt: async (tx) => {
+  const rateLimitedOutcome = await executeReservedRateLimitedWork<
+    PasswordVerificationState,
+    ReauthenticateServiceResult
+  >({
+    buckets: [
+      {
+        scope: 'totp',
+        normalizedIdentifier: `reauth:${principal.userId}`,
+        sourceIp: meta.ipAddress,
+      },
+    ],
+    prepareInReservationTx: async (tx) => {
       const user = await findAuthUserById(tx, principal.userId);
+      return { user, passwordVerified: false };
+    },
+    afterReserve: async (prepared) => {
+      const verified = await runWithArgon2Semaphore(async () => {
+        if (!prepared.user || !prepared.user.passwordHash) {
+          await passwordVerifier.runDummyPasswordVerification(password);
+          return false;
+        }
+        return passwordVerifier.verifyPassword(password, prepared.user.passwordHash);
+      });
+      return {
+        user: prepared.user,
+        passwordVerified: verified,
+      };
+    },
+    settleInTx: async (tx, state) => {
+      const user = state.user ? ((await findAuthUserById(tx, state.user.id)) ?? state.user) : null;
       if (!user || user.accountStatus !== 'ACTIVE' || !user.passwordHash) {
         return {
           outcome: 'failure',
@@ -717,8 +870,7 @@ export async function reauthenticateSession(
         };
       }
 
-      const passwordValid = await verifyPassword(password, user.passwordHash);
-      if (!passwordValid) {
+      if (!state.passwordVerified) {
         return {
           outcome: 'failure',
           errorCode: 'AUTHENTICATION_FAILED',
@@ -740,8 +892,31 @@ export async function reauthenticateSession(
           };
         }
 
-        const secret = decryptTotpSecret(user.totpSecretEncrypted!, totpEncryptionKey);
-        const matchedStep = verifyTotpCode(secret, code);
+        let decrypted: { plaintext: string; usedPreviousKey: boolean };
+        try {
+          decrypted = decryptTotpSecretWithKeyRing(user.totpSecretEncrypted!, totpKeyRing);
+        } catch (err) {
+          logSafeTotpDecryptError(user.id, err);
+          return {
+            outcome: 'failure',
+            errorCode: 'MFA_UNAVAILABLE',
+            statusCode: 503,
+            errorMessage: 'Multi-factor authentication is temporarily unavailable.',
+            recordFailedAttempt: false,
+            auditInput: {
+              actorUserId: user.id,
+              actorType: resolveAuditActorType(user),
+              action: AUTH_AUDIT_EVENTS.LOGIN_FAILED,
+              entityType: 'user_session',
+              entityId: principal.sessionId,
+              payloadSnapshot: { stage: 'reauthentication', reason: 'totp_decrypt_failed' },
+              ipAddress: meta.ipAddress,
+              userAgent: meta.userAgent,
+            },
+          };
+        }
+
+        const matchedStep = verifyTotpCode(decrypted.plaintext, code);
         if (matchedStep === null || !(await claimTotpStepIfUnreplayed(tx, user.id, matchedStep))) {
           return {
             outcome: 'failure',
@@ -749,6 +924,11 @@ export async function reauthenticateSession(
             statusCode: 401,
             errorMessage: 'Invalid authentication code.',
           };
+        }
+
+        if (decrypted.usedPreviousKey) {
+          const reencrypted = encryptTotpSecret(decrypted.plaintext, totpKeyRing.currentKey);
+          await updateActiveTotpSecretEncrypted(tx, user.id, reencrypted);
         }
 
         authenticationLevel = 'mfa';
