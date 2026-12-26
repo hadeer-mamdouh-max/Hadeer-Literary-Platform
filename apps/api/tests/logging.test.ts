@@ -47,6 +47,8 @@ async function withServer(expressApp: Express, fn: (baseUrl: string) => Promise<
   }
 }
 
+const TEST_TOTP_KEY = Buffer.alloc(32, 0x33);
+
 describe('Pino Structured Logging, Redaction, Request ID & App Factory', () => {
   it('exposes explicit REDACT_PATHS covering auth headers, cookies, tokens, passwords, secrets, and emails', () => {
     const expectedRequired = [
@@ -85,7 +87,13 @@ describe('Pino Structured Logging, Redaction, Request ID & App Factory', () => {
   it('(a) redacts Authorization Bearer token and sensitive logger fields', async () => {
     const sink = createMemoryLogStream();
     const testLogger = createLogger({ destination: sink.stream });
-    const testApp = createApp({ logger: testLogger });
+    const testApp = createApp({
+      corsOrigin: 'http://localhost:3000',
+      totpEncryptionKey: TEST_TOTP_KEY,
+      secureCookies: false,
+      trustProxy: false,
+      logger: testLogger,
+    });
     const secretToken = 'super-sensitive-bearer-token-987654';
 
     testLogger.info({
@@ -113,7 +121,13 @@ describe('Pino Structured Logging, Redaction, Request ID & App Factory', () => {
   it('(b) emits one JSON log line with ISO-8601 time, top-level reqId, and echoed X-Request-ID for GET /api/v1/health', async () => {
     const sink = createMemoryLogStream();
     const testLogger = createLogger({ destination: sink.stream });
-    const testApp = createApp({ logger: testLogger });
+    const testApp = createApp({
+      corsOrigin: 'http://localhost:3000',
+      totpEncryptionKey: TEST_TOTP_KEY,
+      secureCookies: false,
+      trustProxy: false,
+      logger: testLogger,
+    });
     const inboundReqId = 'req-trace_2026:abc-01';
 
     await withServer(testApp, async (baseUrl) => {
@@ -137,7 +151,13 @@ describe('Pino Structured Logging, Redaction, Request ID & App Factory', () => {
   it('(c) rejects malformed X-Request-ID (spaces or >128 chars) and generates a fresh UUID', async () => {
     const sink = createMemoryLogStream();
     const testLogger = createLogger({ destination: sink.stream });
-    const testApp = createApp({ logger: testLogger });
+    const testApp = createApp({
+      corsOrigin: 'http://localhost:3000',
+      totpEncryptionKey: TEST_TOTP_KEY,
+      secureCookies: false,
+      trustProxy: false,
+      logger: testLogger,
+    });
     const withSpaces = 'invalid req id with spaces';
     const tooLong = 'a'.repeat(129);
 
@@ -183,6 +203,9 @@ describe('Pino Structured Logging, Redaction, Request ID & App Factory', () => {
       const testLogger = createLogger({ destination: sink.stream });
       const customApp = createApp({
         corsOrigin: 'https://allowed.example',
+        totpEncryptionKey: TEST_TOTP_KEY,
+        secureCookies: false,
+        trustProxy: false,
         logger: testLogger,
       });
 
@@ -207,7 +230,13 @@ describe('Pino Structured Logging, Redaction, Request ID & App Factory', () => {
   it('strips query strings and omits req.query for 200 responses carrying sensitive query params', async () => {
     const sink = createMemoryLogStream();
     const testLogger = createLogger({ destination: sink.stream });
-    const testApp = createApp({ logger: testLogger });
+    const testApp = createApp({
+      corsOrigin: 'http://localhost:3000',
+      totpEncryptionKey: TEST_TOTP_KEY,
+      secureCookies: false,
+      trustProxy: false,
+      logger: testLogger,
+    });
 
     const sensitiveParams = [
       'SECRET_TOKEN_111',

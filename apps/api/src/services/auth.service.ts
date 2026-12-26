@@ -47,6 +47,7 @@ import {
 } from '../security/encryption.js';
 import { passwordVerifier } from '../security/password.js';
 import {
+  executeIpPreCheckedRateLimitedWork,
   executeRateLimitedAuth,
   executeReservedRateLimitedWork,
   runWithArgon2Semaphore,
@@ -350,14 +351,29 @@ export async function verifyMfaLoginChallenge(
   }
 
   const tokenHash = hashOpaqueToken(rawChallengeToken);
-  const preLookup = await findMfaChallengeByTokenHash(getPool(), tokenHash, false);
-  const rateLimitIdentifier = preLookup ? `user:${preLookup.userId}` : `challenge:${tokenHash}`;
 
-  const rateLimitedOutcome = await executeRateLimitedAuth<MfaVerifyServiceResult>({
-    scope: 'totp',
-    normalizedIdentifier: rateLimitIdentifier,
-    sourceIp: meta.ipAddress,
-    attempt: async (tx) => {
+  const rateLimitedOutcome = await executeIpPreCheckedRateLimitedWork<
+    undefined,
+    MfaVerifyServiceResult
+  >({
+    preBucket: {
+      scope: 'totp_ip',
+      normalizedIdentifier: '',
+      sourceIp: meta.ipAddress,
+    },
+    resolveSecondaryAndPrepareInTx: async (tx) => {
+      const preLookup = await findMfaChallengeByTokenHash(tx, tokenHash, false);
+      const rateLimitIdentifier = preLookup ? `user:${preLookup.userId}` : `challenge:${tokenHash}`;
+      return {
+        secondaryBucket: {
+          scope: 'totp',
+          normalizedIdentifier: rateLimitIdentifier,
+          sourceIp: meta.ipAddress,
+        },
+        prepared: undefined,
+      };
+    },
+    settleInTx: async (tx) => {
       const challenge = await findMfaChallengeByTokenHash(tx, tokenHash, true);
       if (
         !challenge ||

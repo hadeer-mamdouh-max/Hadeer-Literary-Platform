@@ -137,6 +137,7 @@ describe('Fault-tolerant PostgreSQL test cleanup helper', () => {
       'DROP ROLE IF EXISTS "app"',
       'DROP ROLE IF EXISTS "migrator"',
       'DROP ROLE IF EXISTS "audit_writer"',
+      'DROP ROLE IF EXISTS "auth_maintainer"',
     ]);
 
     let adminOpen = true;

@@ -118,7 +118,7 @@ export const authRateLimitAttempts = pgTable(
   },
   (table) => [
     check('chk_auth_rate_limit_bucket_hex', sql`bucket_key ~ '^[0-9a-f]{64}$'`),
-    check('chk_auth_rate_limit_scope', sql`scope IN ('login', 'login_ip', 'totp')`),
+    check('chk_auth_rate_limit_scope', sql`scope IN ('login', 'login_ip', 'totp', 'totp_ip')`),
     check('chk_auth_rate_limit_kind', sql`attempt_kind IN ('pending', 'failed')`),
     index('idx_auth_rate_limit_bucket_time').on(table.bucketKey, table.attemptedAt),
     index('idx_auth_rate_limit_active').on(table.bucketKey, table.scope, table.expiresAt),

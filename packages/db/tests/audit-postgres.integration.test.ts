@@ -880,7 +880,124 @@ describe.skipIf(!ADMIN_URL)(
       });
     });
 
-    it('executes purge_expired_auth_records() idempotently (FIX 11) while keeping direct DELETE blocked (42501)', async () => {
+    it('verifies F3 auth_maintainer ownership, PG 16 memberships, least-privilege grants, and F4 1-hour consumed challenge retention', async () => {
+      // 1-6: Function ownership, NOLOGIN role config, app isolation, PUBLIC blocked, app EXECUTE allowed
+      const fnOwnerRes = await appPool.query<{
+        owner_name: string;
+        rolcanlogin: boolean;
+        rolsuper: boolean;
+        rolcreatedb: boolean;
+        rolcreaterole: boolean;
+        rolbypassrls: boolean;
+        prosecdef: boolean;
+        provolatile: string;
+        proconfig: string[] | null;
+        maintainer_schema_create: boolean;
+        public_exec: boolean;
+        app_exec: boolean;
+        migrator_has_set: boolean;
+      }>(`
+        SELECT
+          r.rolname AS owner_name,
+          r.rolcanlogin,
+          r.rolsuper,
+          r.rolcreatedb,
+          r.rolcreaterole,
+          r.rolbypassrls,
+          p.prosecdef,
+          p.provolatile::text AS provolatile,
+          p.proconfig,
+          has_schema_privilege('auth_maintainer', 'public', 'CREATE') AS maintainer_schema_create,
+          has_function_privilege('public', p.oid, 'EXECUTE') AS public_exec,
+          has_function_privilege('app', p.oid, 'EXECUTE') AS app_exec,
+          pg_has_role('migrator', 'auth_maintainer', 'SET') AS migrator_has_set
+        FROM pg_catalog.pg_proc p
+        JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+        JOIN pg_catalog.pg_roles r ON r.oid = p.proowner
+        WHERE n.nspname = 'public'
+          AND p.proname = 'purge_expired_auth_records'
+      `);
+
+      expect(fnOwnerRes.rows).toHaveLength(1);
+      expect(fnOwnerRes.rows[0]).toEqual({
+        owner_name: 'auth_maintainer',
+        rolcanlogin: false,
+        rolsuper: false,
+        rolcreatedb: false,
+        rolcreaterole: false,
+        rolbypassrls: false,
+        prosecdef: true,
+        provolatile: 'v',
+        proconfig: ['search_path=pg_catalog, public'],
+        maintainer_schema_create: false,
+        public_exec: false,
+        app_exec: true,
+        migrator_has_set: true,
+      });
+
+      // 3 & 4: `app` must never be a direct or indirect member of `auth_maintainer` or `migrator`
+      const appMembershipRes = await appPool.query<{ role_name: string }>(`
+        WITH RECURSIVE role_tree AS (
+          SELECT m.roleid
+          FROM pg_catalog.pg_auth_members m
+          JOIN pg_catalog.pg_roles member_role ON member_role.oid = m.member
+          WHERE member_role.rolname = 'app'
+          UNION
+          SELECT m.roleid
+          FROM pg_catalog.pg_auth_members m
+          JOIN role_tree rt ON rt.roleid = m.member
+        )
+        SELECT r.rolname AS role_name
+        FROM role_tree rt
+        JOIN pg_catalog.pg_roles r ON r.oid = rt.roleid
+        WHERE r.rolname IN ('auth_maintainer', 'migrator', 'audit_writer')
+      `);
+      expect(appMembershipRes.rows).toHaveLength(0);
+
+      // 8: `auth_maintainer` has ONLY SELECT/DELETE on retention tables, zero TRUNCATE, zero audit_ledger/users/roles/platform_owner access
+      const maintainerPrivsRes = await appPool.query<{
+        table_name: string;
+        can_select: boolean;
+        can_insert: boolean;
+        can_update: boolean;
+        can_delete: boolean;
+        can_truncate: boolean;
+      }>(`
+        SELECT
+          t.table_name,
+          has_table_privilege('auth_maintainer', format('public.%I', t.table_name), 'SELECT') AS can_select,
+          has_table_privilege('auth_maintainer', format('public.%I', t.table_name), 'INSERT') AS can_insert,
+          has_table_privilege('auth_maintainer', format('public.%I', t.table_name), 'UPDATE') AS can_update,
+          has_table_privilege('auth_maintainer', format('public.%I', t.table_name), 'DELETE') AS can_delete,
+          has_table_privilege('auth_maintainer', format('public.%I', t.table_name), 'TRUNCATE') AS can_truncate
+        FROM unnest(ARRAY[
+          'user_sessions',
+          'mfa_challenges',
+          'auth_rate_limit_attempts',
+          'audit_ledger',
+          'users',
+          'roles',
+          'platform_owner'
+        ]::text[]) AS t(table_name)
+      `);
+
+      const allowedRetentionTables = new Set([
+        'user_sessions',
+        'mfa_challenges',
+        'auth_rate_limit_attempts',
+      ]);
+      for (const row of maintainerPrivsRes.rows) {
+        const isAllowed = allowedRetentionTables.has(row.table_name);
+        expect(row).toEqual({
+          table_name: row.table_name,
+          can_select: isAllowed,
+          can_insert: false,
+          can_update: false,
+          can_delete: isAllowed,
+          can_truncate: false,
+        });
+      }
+
       const userId = randomUUID();
       await appPool.query(
         `INSERT INTO public.users (id, email, user_type, account_status)
@@ -914,31 +1031,41 @@ describe.skipIf(!ADMIN_URL)(
         ]
       );
 
-      // Active challenge (retained), expired challenge (purged), consumed challenge (purged)
+      // F4 3 required challenge cases + active unconsumed challenge:
+      // - activeChallengeId: unconsumed & unexpired -> survives
+      // - expiredUnconsumedChallengeId: unconsumed & expired -> deleted immediately
+      // - consumed10mAgoExpiredId: consumed 10 minutes ago (even though expires_at passed 5 min ago!) -> survives 1h retention
+      // - consumed2hAgoId: consumed 2 hours ago -> deleted
       const activeChallengeId = randomUUID();
+      const expiredUnconsumedChallengeId = randomUUID();
+      const consumed10mAgoExpiredId = randomUUID();
+      const consumed2hAgoId = randomUUID();
       await appPool.query(
         `INSERT INTO public.mfa_challenges (id, user_id, token_hash, expires_at, consumed_at)
          VALUES
-           ($1, $4, $5, now() + interval '4 minutes', NULL),
-           ($2, $4, $6, now() - interval '1 minute', NULL),
-           ($3, $4, $7, now() + interval '4 minutes', now() - interval '10 seconds')`,
+           ($1, $5, $6, now() + interval '4 minutes', NULL),
+           ($2, $5, $7, now() - interval '1 minute', NULL),
+           ($3, $5, $8, now() - interval '5 minutes', now() - interval '10 minutes'),
+           ($4, $5, $9, now() - interval '2 hours', now() - interval '2 hours')`,
         [
           activeChallengeId,
-          randomUUID(),
-          randomUUID(),
+          expiredUnconsumedChallengeId,
+          consumed10mAgoExpiredId,
+          consumed2hAgoId,
           userId,
           '4'.repeat(64),
           '5'.repeat(64),
           '6'.repeat(64),
+          '9'.repeat(64),
         ]
       );
 
-      // Active rate limit (retained) + expired rate limit (purged)
+      // Active rate limit (retained) + expired rate limit (purged) including totp_ip (F8)
       await appPool.query(
         `INSERT INTO public.auth_rate_limit_attempts (bucket_key, scope, attempt_kind, attempted_at, expires_at)
          VALUES
            ($1, 'login', 'failed', now(), now() + interval '10 minutes'),
-           ($2, 'login_ip', 'pending', now() - interval '2 minutes', now() - interval '1 minute')`,
+           ($2, 'totp_ip', 'pending', now() - interval '2 minutes', now() - interval '1 minute')`,
         ['7'.repeat(64), '8'.repeat(64)]
       );
 
@@ -963,11 +1090,14 @@ describe.skipIf(!ADMIN_URL)(
       );
 
       const remainingChallenges = await appPool.query<{ id: string }>(
-        'SELECT id FROM public.mfa_challenges WHERE user_id = $1',
+        'SELECT id FROM public.mfa_challenges WHERE user_id = $1 ORDER BY id',
         [userId]
       );
-      expect(remainingChallenges.rows.map((r) => r.id)).toEqual([activeChallengeId]);
+      expect(remainingChallenges.rows.map((r) => r.id).sort()).toEqual(
+        [activeChallengeId, consumed10mAgoExpiredId].sort()
+      );
 
+      // 7: Direct DELETE by app on user_sessions and mfa_challenges remains blocked (42501)
       await expect(appPool.query('DELETE FROM public.user_sessions')).rejects.toMatchObject({
         code: '42501',
       });

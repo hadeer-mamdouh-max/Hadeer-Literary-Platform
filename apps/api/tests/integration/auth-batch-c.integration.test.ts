@@ -1,11 +1,16 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import type { AddressInfo } from 'node:net';
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import type { Express } from 'express';
 import { AUTH_AUDIT_EVENTS, normalizeEmail } from '@hadeer/types';
-import { closeDb, getPool, verifyAuditLedgerInternal } from '@hadeer/db';
+import { closeDb, getPool, purgeExpiredAuthRecords, verifyAuditLedgerInternal } from '@hadeer/db';
+import { createApp } from '../../src/app.js';
+import { CSRF_COOKIE_NAME, MFA_CHALLENGE_COOKIE_NAME } from '../../src/auth/cookies.js';
+import { issueCsrfToken } from '../../src/middleware/csrf.js';
 import {
   createSessionRecord,
   touchAndLoadActiveSession,
@@ -13,7 +18,6 @@ import {
 } from '../../src/repositories/auth.repository.js';
 import { decryptTotpSecret, encryptTotpSecret } from '../../src/security/encryption.js';
 import { hashPassword } from '../../src/security/password.js';
-import { cleanupExpiredRateLimitAttempts } from '../../src/security/rate-limit.js';
 import { hashOpaqueToken } from '../../src/security/tokens.js';
 import { generateTotpCode } from '../../src/security/totp.js';
 import {
@@ -29,7 +33,7 @@ import {
 const API_DIR = resolve(__dirname, '../..');
 const DB_PACKAGE_DIR = resolve(API_DIR, '../../packages/db');
 const TEST_DB_PREFIX = 'hadeer_auth_test_';
-const CLUSTER_ROLES = ['app', 'migrator', 'audit_writer'] as const;
+const CLUSTER_ROLES = ['app', 'migrator', 'audit_writer', 'auth_maintainer'] as const;
 const TEST_TOTP_KEY = Buffer.alloc(32, 0x55);
 const TEST_PREVIOUS_KEY = Buffer.alloc(32, 0x22);
 
@@ -598,13 +602,99 @@ describe('PostgreSQL 16 Batch C Authentication, Hardening (FIX 1-12) & T2 Integr
     );
     assert.equal(finalSlotRace.filter((r) => r.status === 'RATE_LIMITED').length, 1);
 
-    // Expired rate-limit cleanup
+    // F8 PG 16: 30 concurrent HTTP MFA verify requests from 1 IP with random challenge cookies ->
+    // at most 25 proceed past reservation, remaining receive HTTP 429, audit_ledger gains <= 25 rows,
+    // and existing user-scoped totp (5/15m) + login limits remain unchanged.
+    const auditBeforeMfaBurstRes = await runtimePool.query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt FROM public.audit_ledger`
+    );
+    const auditCountBeforeBurst = Number(auditBeforeMfaBurstRes.rows[0]!.cnt);
+
+    const apiApp: Express = createApp({
+      corsOrigin: 'http://localhost:3000',
+      totpEncryptionKey: TEST_TOTP_KEY,
+      secureCookies: false,
+      trustProxy: 1,
+    });
+    const server = await new Promise<ReturnType<Express['listen']>>((resolveStarted) => {
+      const started = apiApp.listen(0, '127.0.0.1', () => resolveStarted(started));
+    });
+
+    try {
+      const addr = server.address() as AddressInfo;
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+      const csrf = issueCsrfToken(300_000);
+
+      const mfaResponses = await Promise.all(
+        Array.from({ length: 30 }, (_, idx) =>
+          fetch(`${baseUrl}/api/v1/auth/mfa/verify`, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              origin: 'http://localhost:3000',
+              'x-forwarded-for': '198.51.100.77',
+              cookie: `${MFA_CHALLENGE_COOKIE_NAME}=random-mfa-challenge-${idx}-${randomBytes(8).toString('hex')}; ${CSRF_COOKIE_NAME}=${csrf.rawToken}`,
+              'x-csrf-token': csrf.rawToken,
+            },
+            body: JSON.stringify({ code: '123456' }),
+          })
+        )
+      );
+
+      assert.equal(mfaResponses.filter((r) => r.status === 429).length, 5);
+      assert.equal(mfaResponses.filter((r) => r.status === 401).length, 25);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolveClosed, rejectClosed) => {
+        server.close((err) => (err ? rejectClosed(err) : resolveClosed()));
+      });
+    }
+
+    const auditAfterMfaBurstRes = await runtimePool.query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt FROM public.audit_ledger`
+    );
+    const auditCountDelta = Number(auditAfterMfaBurstRes.rows[0]!.cnt) - auditCountBeforeBurst;
+    assert.equal(auditCountDelta, 25);
+
+    const pendingAfterMfaBurstRes = await runtimePool.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM public.auth_rate_limit_attempts WHERE attempt_kind = 'pending'`
+    );
+    assert.equal(pendingAfterMfaBurstRes.rows[0]?.cnt, 0);
+
+    // Existing user-scoped TOTP limit remains 5 per 15 minutes (test from a fresh IP so totp_ip does not trigger first)
+    const userScopedStart = await loginWithPassword(email, 'MfaSecretPass#2026', {
+      ipAddress: '198.51.100.88',
+      userAgent: 'integration-test',
+    });
+    assert.equal(userScopedStart.status, 'MFA_REQUIRED');
+    for (let i = 0; i < 5; i += 1) {
+      await assert.rejects(
+        () =>
+          verifyMfaLoginChallenge(
+            userScopedStart.rawChallengeToken,
+            '000000',
+            { currentKey: TEST_TOTP_KEY },
+            { ipAddress: `198.51.100.${90 + i}`, userAgent: 'integration-test' }
+          ),
+        (err: unknown) => err instanceof Error
+      );
+    }
+    const sixthUserScoped = await verifyMfaLoginChallenge(
+      userScopedStart.rawChallengeToken,
+      '000000',
+      { currentKey: TEST_TOTP_KEY },
+      { ipAddress: '198.51.100.99', userAgent: 'integration-test' }
+    );
+    assert.equal(sixthUserScoped.status, 'RATE_LIMITED');
+
+    // Authoritative purge (F5 removed duplicate cleanupExpiredRateLimitAttempts)
     await runtimePool.query(
       `INSERT INTO public.auth_rate_limit_attempts (bucket_key, scope, attempt_kind, attempted_at, expires_at)
-       VALUES ($1, 'login', 'failed', now() - interval '20 minutes', now() - interval '5 minutes')`,
+       VALUES ($1, 'totp_ip', 'failed', now() - interval '20 minutes', now() - interval '5 minutes')`,
       ['e'.repeat(64)]
     );
-    assert.ok((await cleanupExpiredRateLimitAttempts(runtimePool)) >= 1);
+    const purgeResult = await purgeExpiredAuthRecords(runtimePool);
+    assert.ok(purgeResult.deletedRateLimitAttempts >= 1);
 
     // All 5 auth events recorded & ledger hash-chain verified
     const auditActionsRes = await runtimePool.query<{ action: string }>(

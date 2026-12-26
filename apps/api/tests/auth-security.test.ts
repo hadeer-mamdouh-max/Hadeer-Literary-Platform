@@ -259,6 +259,8 @@ describe('Batch C Auth Security Controls, Hardening Fixes (1-12) & T1-T8 Tests',
     const fullApp = createApp({
       corsOrigin: 'http://localhost:3000',
       totpEncryptionKey: TEST_TOTP_KEY,
+      secureCookies: false,
+      trustProxy: false,
       sessionLoader: async () => null,
     });
     await withServer(fullApp, async (baseUrl) => {
@@ -318,6 +320,7 @@ describe('Batch C Auth Security Controls, Hardening Fixes (1-12) & T1-T8 Tests',
     const app = createApp({
       corsOrigin: 'http://localhost:3000',
       totpEncryptionKey: TEST_TOTP_KEY,
+      secureCookies: false,
       trustProxy: false,
     });
 
@@ -567,6 +570,7 @@ describe('Batch C Auth Security Controls, Hardening Fixes (1-12) & T1-T8 Tests',
     const proxiedApp = createApp({
       corsOrigin: 'http://localhost:3000',
       totpEncryptionKey: TEST_TOTP_KEY,
+      secureCookies: false,
       trustProxy: 1,
     });
     await withServer(proxiedApp, async (baseUrl) => {
@@ -673,6 +677,8 @@ describe('Batch C Auth Security Controls, Hardening Fixes (1-12) & T1-T8 Tests',
       corsOrigin: 'http://localhost:3000',
       logger: testLogger,
       totpEncryptionKey: TEST_WRONG_KEY,
+      secureCookies: false,
+      trustProxy: false,
     });
     await withServer(wrongKeyApp, async (baseUrl) => {
       // T4: Invalid CSRF on MFA challenge asserts exact 403 + CSRF_INVALID
@@ -735,6 +741,8 @@ describe('Batch C Auth Security Controls, Hardening Fixes (1-12) & T1-T8 Tests',
       logger: testLogger,
       totpEncryptionKey: TEST_TOTP_KEY,
       totpEncryptionKeyPrevious: TEST_PREVIOUS_KEY,
+      secureCookies: false,
+      trustProxy: false,
     });
     const totpCode = generateTotpCode(secret);
     await withServer(rotationApp, async (baseUrl) => {
@@ -772,6 +780,8 @@ describe('Batch C Auth Security Controls, Hardening Fixes (1-12) & T1-T8 Tests',
       corsOrigin: 'http://localhost:3000',
       logger: testLogger,
       totpEncryptionKey: TEST_TOTP_KEY,
+      secureCookies: false,
+      trustProxy: false,
     });
     await withServer(currentOnlyApp, async (baseUrl) => {
       const nextStepCode = generateTotpCode(secret, Date.now() + 30_000);
@@ -901,6 +911,8 @@ describe('Batch C Auth Security Controls, Hardening Fixes (1-12) & T1-T8 Tests',
     const app = createApp({
       corsOrigin: 'http://localhost:3000',
       totpEncryptionKey: TEST_TOTP_KEY,
+      secureCookies: false,
+      trustProxy: false,
       sessionLoader: async (tokenHash) =>
         tokenHash === hashOpaqueToken('session-a-token') ? activeSessionA : null,
     });
@@ -946,6 +958,8 @@ describe('Batch C Auth Security Controls, Hardening Fixes (1-12) & T1-T8 Tests',
     const app = createApp({
       corsOrigin: 'http://localhost:3000',
       totpEncryptionKey: TEST_TOTP_KEY,
+      secureCookies: false,
+      trustProxy: false,
     });
 
     await withServer(app, async (baseUrl) => {
@@ -966,6 +980,141 @@ describe('Batch C Auth Security Controls, Hardening Fixes (1-12) & T1-T8 Tests',
           'CSRF_INVALID'
         );
       }
+    });
+  });
+
+  it('F8: checks and reserves totp_ip (max 25/15m) before MFA challenge lookup, limits audit writes to <= 25, and preserves 5/15m per-user limit', async () => {
+    const rateState = createInMemoryRateLimitState();
+    let challengeQueriesCount = 0;
+    const auditPayloads: Array<{ reason?: string }> = [];
+
+    const mockQuery = async (sql: string, values?: unknown[]) => {
+      const handled = rateState.handleRateLimitSql(sql, values);
+      if (handled) return handled;
+      if (sql.includes('FROM public.mfa_challenges')) {
+        challengeQueriesCount += 1;
+        return { rows: [] };
+      }
+      if (sql.includes('public.audit_append')) {
+        auditPayloads.push(JSON.parse(String(values?.[5] ?? '{}')) as { reason?: string });
+        return { rows: [buildMockAuditRow(values)] };
+      }
+      return { rows: [] };
+    };
+
+    mock.method(pool, 'query', mockQuery);
+    mock.method(pool, 'connect', async () => ({ query: mockQuery, release() {} }));
+
+    const app = createApp({
+      corsOrigin: 'http://localhost:3000',
+      totpEncryptionKey: TEST_TOTP_KEY,
+      secureCookies: false,
+      trustProxy: false,
+    });
+
+    await withServer(app, async (baseUrl) => {
+      const csrf = issueCsrfToken(300_000);
+      const responses = await Promise.all(
+        Array.from({ length: 30 }, (_, idx) =>
+          fetch(`${baseUrl}/api/v1/auth/mfa/verify`, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              origin: 'http://localhost:3000',
+              cookie: `${MFA_CHALLENGE_COOKIE_NAME}=random-challenge-${idx}; ${CSRF_COOKIE_NAME}=${csrf.rawToken}`,
+              'x-csrf-token': csrf.rawToken,
+            },
+            body: JSON.stringify({ code: '123456' }),
+          })
+        )
+      );
+
+      const statusCounts = responses.reduce<Record<number, number>>((acc, r) => {
+        acc[r.status] = (acc[r.status] ?? 0) + 1;
+        return acc;
+      }, {});
+      assert.equal(statusCounts[401], 25);
+      assert.equal(statusCounts[429], 5);
+      assert.equal(auditPayloads.length, 25);
+      // 25 proceeding requests do 1 lookup in TX#1 + 1 lock lookup in TX#2; the 5 blocked by totp_ip do zero lookups
+      assert.equal(challengeQueriesCount, 50);
+      assert.equal(rateState.rows.filter((r) => r.attemptKind === 'pending').length, 0);
+      assert.equal(
+        rateState.rows.filter((r) => r.scope === 'totp_ip' && r.attemptKind === 'failed').length,
+        25
+      );
+    });
+  });
+
+  it('F4: attributes replayed consumed MFA challenges inside the 1h retention window to challenge_consumed even past expires_at', async () => {
+    const rateState = createInMemoryRateLimitState();
+    const auditPayloads: Array<{ reason?: string }> = [];
+    const userId = '22222222-2222-4222-8222-222222222222';
+    const challengeId = '44444444-4444-4444-8444-444444444444';
+
+    const mockQuery = async (sql: string, values?: unknown[]) => {
+      const handled = rateState.handleRateLimitSql(sql, values);
+      if (handled) return handled;
+      if (sql.includes('FROM public.mfa_challenges')) {
+        return {
+          rows: [
+            {
+              id: challengeId,
+              user_id: userId,
+              expires_at: new Date(Date.now() - 5 * 60_000).toISOString(),
+              consumed_at: new Date(Date.now() - 10 * 60_000).toISOString(),
+            },
+          ],
+        };
+      }
+      if (sql.includes('FROM public.users')) {
+        return {
+          rows: [
+            {
+              id: userId,
+              email: 'reader@example.com',
+              password_hash: 'hash',
+              user_type: 'READER',
+              account_status: 'ACTIVE',
+              person_id: null,
+              totp_secret_encrypted: null,
+              is_platform_owner: false,
+              roles: ['READER'],
+            },
+          ],
+        };
+      }
+      if (sql.includes('public.audit_append')) {
+        auditPayloads.push(JSON.parse(String(values?.[5] ?? '{}')) as { reason?: string });
+        return { rows: [buildMockAuditRow(values)] };
+      }
+      return { rows: [] };
+    };
+
+    mock.method(pool, 'query', mockQuery);
+    mock.method(pool, 'connect', async () => ({ query: mockQuery, release() {} }));
+
+    const app = createApp({
+      corsOrigin: 'http://localhost:3000',
+      totpEncryptionKey: TEST_TOTP_KEY,
+      secureCookies: false,
+      trustProxy: false,
+    });
+
+    await withServer(app, async (baseUrl) => {
+      const csrf = issueCsrfToken(300_000);
+      const res = await fetch(`${baseUrl}/api/v1/auth/mfa/verify`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'http://localhost:3000',
+          cookie: `${MFA_CHALLENGE_COOKIE_NAME}=consumed-challenge-tok; ${CSRF_COOKIE_NAME}=${csrf.rawToken}`,
+          'x-csrf-token': csrf.rawToken,
+        },
+        body: JSON.stringify({ code: '123456' }),
+      });
+      assert.equal(res.status, 401);
+      assert.equal(auditPayloads[0]?.reason, 'challenge_consumed');
     });
   });
 });

@@ -9,6 +9,7 @@ const PACKAGE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const REPO_ROOT = resolve(PACKAGE_DIR, '../..');
 const MIGRATION_0007_PATH = resolve(PACKAGE_DIR, 'drizzle/0007_auth_security_foundation.sql');
 const MIGRATION_0008_PATH = resolve(PACKAGE_DIR, 'drizzle/0008_auth_hardening.sql');
+const MIGRATION_0009_PATH = resolve(PACKAGE_DIR, 'drizzle/0009_auth_retention.sql');
 const BOOTSTRAP_OWNER_PATH = resolve(PACKAGE_DIR, 'sql/bootstrap_platform_owner.sql');
 
 describe('Batch C Auth Schema, Migration 0007, and Shared Contracts', () => {
@@ -105,5 +106,43 @@ describe('Batch C Auth Schema, Migration 0007, and Shared Contracts', () => {
     expect(envExample).toContain('TRUST_PROXY=false');
     expect(envExample).toContain('TOTP_ENCRYPTION_KEY_PREVIOUS');
     expect(envExample).toContain('openssl rand -base64 32');
+    expect(envExample).toContain('AUTH_PURGE_INTERVAL_MS');
+  });
+
+  it('keeps 0009 retention migration compliant with F3 auth_maintainer role, F4 1h challenge preservation, F6 CLI script, and F8 totp_ip scope', () => {
+    const sql0009 = readFileSync(MIGRATION_0009_PATH, 'utf8');
+    expect(sql0009).toContain("CHECK (scope IN ('login', 'login_ip', 'totp', 'totp_ip'))");
+    expect(sql0009).toContain('CREATE ROLE auth_maintainer WITH');
+    expect(sql0009).toContain('NOLOGIN');
+    expect(sql0009).toContain('(consumed_at IS NULL AND expires_at <= now())');
+    expect(sql0009).toContain("consumed_at <= now() - interval '1 hour'");
+    expect(sql0009).toContain(
+      'GRANT SELECT, DELETE ON TABLE public.user_sessions TO auth_maintainer;'
+    );
+    expect(sql0009).toContain(
+      'GRANT SELECT, DELETE ON TABLE public.mfa_challenges TO auth_maintainer;'
+    );
+    expect(sql0009).toContain(
+      'GRANT SELECT, DELETE ON TABLE public.auth_rate_limit_attempts TO auth_maintainer;'
+    );
+    expect(sql0009).toContain(
+      'REVOKE ALL PRIVILEGES ON TABLE public.audit_ledger FROM auth_maintainer;'
+    );
+    expect(sql0009).toContain('REVOKE ALL PRIVILEGES ON TABLE public.users FROM auth_maintainer;');
+    expect(sql0009).toContain(
+      'ALTER FUNCTION public.purge_expired_auth_records() OWNER TO auth_maintainer;'
+    );
+    expect(sql0009).toContain(
+      'REVOKE ALL ON FUNCTION public.purge_expired_auth_records() FROM PUBLIC;'
+    );
+    expect(sql0009).toContain(
+      'GRANT EXECUTE ON FUNCTION public.purge_expired_auth_records() TO app;'
+    );
+
+    const dbPkg = JSON.parse(readFileSync(resolve(PACKAGE_DIR, 'package.json'), 'utf8')) as {
+      scripts?: Record<string, string>;
+    };
+    expect(dbPkg.scripts?.['maintenance:purge']).toBe('node dist/maintenance.js');
+    expect(dbPkg.scripts?.['maintenance:purge:dev']).toBe('tsx src/maintenance.ts');
   });
 });

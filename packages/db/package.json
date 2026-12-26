@@ -35,7 +35,8 @@
     "db:migrate": "drizzle-kit migrate",
     "db:check": "drizzle-kit check",
     "db:studio": "drizzle-kit studio",
-    "maintenance:purge": "tsx src/maintenance.ts"
+    "maintenance:purge": "node dist/maintenance.js",
+    "maintenance:purge:dev": "tsx src/maintenance.ts"
   },
   "dependencies": {
     "dotenv": "^16.4.7",

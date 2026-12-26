@@ -1,4 +1,9 @@
-export const DEFAULT_CLUSTER_ROLES = ['app', 'migrator', 'audit_writer'] as const;
+export const DEFAULT_CLUSTER_ROLES = [
+  'app',
+  'migrator',
+  'audit_writer',
+  'auth_maintainer',
+] as const;
 
 export interface PgQueryable {
   query(sql: string, values?: unknown[]): Promise<unknown>;

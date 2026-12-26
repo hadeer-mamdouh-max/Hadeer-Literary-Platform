@@ -5,7 +5,7 @@ import express, { type Request, type Response } from 'express';
 import type { AddressInfo } from 'node:net';
 import type { ApiErrorResponse, HealthResponse } from '@hadeer/types';
 import { z } from 'zod';
-import { app } from '../src/app.js';
+import { createApp } from '../src/app.js';
 import { AppError } from '../src/errors/app-error.js';
 import { createLogger } from '../src/logger.js';
 import { errorHandler } from '../src/middleware/error-handler.js';
@@ -34,13 +34,38 @@ async function withServer(
   }
 }
 
+const TEST_TOTP_KEY = Buffer.alloc(32, 0x33);
+
+function buildTestApp(): express.Express {
+  return createApp({
+    corsOrigin: 'http://localhost:3000',
+    totpEncryptionKey: TEST_TOTP_KEY,
+    secureCookies: false,
+    trustProxy: false,
+  });
+}
+
 describe('API Foundation & Migrated Health Endpoint', () => {
   after(() => {
     mock.restoreAll();
   });
 
+  it('requires explicit validated options in createApp without module-level defaults (F7)', () => {
+    assert.throws(() => createApp(undefined as never), /CreateAppOptions/i);
+    assert.throws(
+      () =>
+        createApp({
+          corsOrigin: '',
+          totpEncryptionKey: TEST_TOTP_KEY,
+          secureCookies: false,
+          trustProxy: false,
+        }),
+      /corsOrigin/i
+    );
+  });
+
   it('preserves GET /api/v1/health status 200 and { status: "ok" } payload', async () => {
-    await withServer(app, async (baseUrl) => {
+    await withServer(buildTestApp(), async (baseUrl) => {
       const res = await fetch(`${baseUrl}/api/v1/health`);
       assert.equal(res.status, 200);
       assert.match(res.headers.get('content-type') ?? '', /application\/json/);
@@ -51,7 +76,7 @@ describe('API Foundation & Migrated Health Endpoint', () => {
   });
 
   it('returns HTTP 400 with standardized ApiErrorResponse for malformed JSON without leaking parser details', async () => {
-    await withServer(app, async (baseUrl) => {
+    await withServer(buildTestApp(), async (baseUrl) => {
       const res = await fetch(`${baseUrl}/api/v1/health`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -77,7 +102,7 @@ describe('API Foundation & Migrated Health Endpoint', () => {
   });
 
   it('returns HTTP 413 with PAYLOAD_TOO_LARGE when request body exceeds configured body-parser limit', async () => {
-    await withServer(app, async (baseUrl) => {
+    await withServer(buildTestApp(), async (baseUrl) => {
       const oversizedPayload = JSON.stringify({ data: 'a'.repeat(150 * 1024) });
       const res = await fetch(`${baseUrl}/api/v1/health`, {
         method: 'POST',
@@ -121,7 +146,7 @@ describe('API Foundation & Migrated Health Endpoint', () => {
   });
 
   it('returns HTTP 404 with NOT_FOUND ApiErrorResponse for unmatched routes', async () => {
-    await withServer(app, async (baseUrl) => {
+    await withServer(buildTestApp(), async (baseUrl) => {
       const res = await fetch(`${baseUrl}/api/v1/does-not-exist`);
       assert.equal(res.status, 404);
       assert.match(res.headers.get('content-type') ?? '', /application\/json/);

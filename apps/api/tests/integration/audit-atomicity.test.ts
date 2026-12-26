@@ -10,7 +10,7 @@ import { withTransaction } from '../../src/transaction.js';
 const API_DIR = resolve(__dirname, '../..');
 const DB_PACKAGE_DIR = resolve(API_DIR, '../../packages/db');
 const TEST_DB_PREFIX = 'hadeer_api_test_';
-const CLUSTER_ROLES = ['app', 'migrator', 'audit_writer'] as const;
+const CLUSTER_ROLES = ['app', 'migrator', 'audit_writer', 'auth_maintainer'] as const;
 
 type DbPool = ReturnType<typeof getPool>;
 

@@ -21,6 +21,7 @@ export interface ValidatedBootEnv {
   readonly totpEncryptionKey: Buffer;
   readonly totpEncryptionKeyPrevious?: Buffer;
   readonly trustProxy: ExpressTrustProxySetting;
+  readonly authPurgeIntervalMs: number;
 }
 
 const VALID_NODE_ENVS = new Set<NodeEnv>(['development', 'test', 'production']);
@@ -28,6 +29,8 @@ const DEFAULT_PORT = 4000;
 const MAX_PORT = 65535;
 const MAX_TRUST_PROXY_HOPS = 32;
 const DEFAULT_CORS_ORIGIN = 'http://localhost:3000';
+export const DEFAULT_AUTH_PURGE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+export const MAX_AUTH_PURGE_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const TOTP_KEY_BYTES = 32;
 
@@ -299,6 +302,31 @@ export function resolveCorsOrigin(env: NodeJS.ProcessEnv = process.env): string 
   return validateCorsOrigin(env.CORS_ORIGIN);
 }
 
+export function validateAuthPurgeIntervalMs(
+  rawInterval: string | undefined,
+  nodeEnv: NodeEnv
+): number {
+  if (rawInterval === undefined) {
+    return nodeEnv === 'test' ? 0 : DEFAULT_AUTH_PURGE_INTERVAL_MS;
+  }
+
+  const trimmed = rawInterval.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `Invalid AUTH_PURGE_INTERVAL_MS: expected 0 (disabled) or an integer up to ${MAX_AUTH_PURGE_INTERVAL_MS} ms.`
+    );
+  }
+
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_AUTH_PURGE_INTERVAL_MS) {
+    throw new Error(
+      `Invalid AUTH_PURGE_INTERVAL_MS: expected 0 (disabled) or an integer up to ${MAX_AUTH_PURGE_INTERVAL_MS} ms.`
+    );
+  }
+
+  return parsed;
+}
+
 /**
  * Validates required startup environment configuration without exposing raw values or secrets.
  */
@@ -317,5 +345,6 @@ export function validateBootEnv(env: NodeJS.ProcessEnv = process.env): Validated
       env.TOTP_ENCRYPTION_KEY_PREVIOUS
     ),
     trustProxy: parseTrustProxy(env.TRUST_PROXY),
+    authPurgeIntervalMs: validateAuthPurgeIntervalMs(env.AUTH_PURGE_INTERVAL_MS, nodeEnv),
   };
 }
