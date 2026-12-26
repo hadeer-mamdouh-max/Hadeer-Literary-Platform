@@ -2,6 +2,7 @@ import type { Server } from 'node:http';
 import { closeDb, setPoolErrorLogger } from '@hadeer/db';
 import { loadEnv, validateBootEnv } from './config/env.js';
 import { logger } from './logger.js';
+import { startAuthPurgeScheduler } from './security/purge-scheduler.js';
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
@@ -10,6 +11,7 @@ export interface ShutdownLifecycleDeps {
     closeIdleConnections?: () => void;
   };
   closeDatabase: () => Promise<void>;
+  stopPurgeScheduler?: () => void;
   exit: (code: number) => void;
   timeoutMs?: number;
   log?: (message: string) => void;
@@ -65,6 +67,8 @@ export function createShutdownHandler(deps: ShutdownLifecycleDeps) {
     if (!isFatal) {
       log(`[API] Received ${reason}. Starting graceful shutdown...`);
     }
+
+    deps.stopPurgeScheduler?.();
 
     const timeoutHandle = setTimeout(() => {
       timedOut = true;
@@ -135,9 +139,15 @@ export async function startServer(): Promise<Server> {
     logger.info(`[API] Health check available at http://localhost:${envConfig.port}/api/v1/health`);
   });
 
+  const purgeScheduler = startAuthPurgeScheduler({
+    intervalMs: envConfig.authPurgeIntervalMs,
+    logger,
+  });
+
   const shutdown = createShutdownHandler({
     server,
     closeDatabase: closeDb,
+    stopPurgeScheduler: () => purgeScheduler.stop(),
     exit: (code) => process.exit(code),
   });
 

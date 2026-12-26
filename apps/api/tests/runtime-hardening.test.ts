@@ -1,13 +1,20 @@
-import { afterEach, describe, it } from 'node:test';
+import { afterEach, describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { cpSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { assertArgon2Supported, validateBootEnv } from '../src/config/env.js';
+import {
+  assertArgon2Supported,
+  DEFAULT_AUTH_PURGE_INTERVAL_MS,
+  validateBootEnv,
+} from '../src/config/env.js';
 import { createShutdownHandler, formatSafeError } from '../src/index.js';
+import { createLogger } from '../src/logger.js';
+import { startAuthPurgeScheduler } from '../src/security/purge-scheduler.js';
 
 const execFileAsync = promisify(execFile);
 const API_DIR = resolve(__dirname, '..');
@@ -55,6 +62,7 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
   const tempDirs: string[] = [];
 
   afterEach(() => {
+    mock.timers.reset();
     while (tempDirs.length > 0) {
       const dir = tempDirs.pop();
       if (dir) {
@@ -84,6 +92,16 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
     assert.ok(valid.totpEncryptionKeyPrevious);
     assert.equal(Buffer.compare(valid.totpEncryptionKeyPrevious, Buffer.alloc(32, 8)), 0);
     assert.equal(valid.trustProxy, 1);
+    assert.equal(valid.authPurgeIntervalMs, DEFAULT_AUTH_PURGE_INTERVAL_MS);
+
+    const disabledInProd = validateBootEnv({
+      NODE_ENV: 'production',
+      DATABASE_URL: 'postgresql://app:top-secret-password@127.0.0.1:5432/hadeer',
+      CORS_ORIGIN: 'https://hadeer.example.com',
+      TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
+      AUTH_PURGE_INTERVAL_MS: '0',
+    });
+    assert.equal(disabledInProd.authPurgeIntervalMs, 0);
 
     const testEnv = validateBootEnv({
       NODE_ENV: 'test',
@@ -93,6 +111,7 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
     });
     assert.equal(testEnv.secureCookies, false);
     assert.deepEqual(testEnv.trustProxy, ['127.0.0.1', '10.0.0.0/8', '::1']);
+    assert.equal(testEnv.authPurgeIntervalMs, 0);
 
     assert.throws(() => assertArgon2Supported(undefined), /Node >=24\.7\.0.*crypto\.argon2/i);
 
@@ -227,6 +246,22 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
           DATABASE_URL: 'postgresql://app:secret-pg@127.0.0.1:5432/db',
           TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
           TRUST_PROXY: '127.0.0.1,',
+        },
+      },
+      {
+        env: {
+          NODE_ENV: 'development',
+          DATABASE_URL: 'postgresql://app:secret-pg@127.0.0.1:5432/db',
+          TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
+          AUTH_PURGE_INTERVAL_MS: '-1',
+        },
+      },
+      {
+        env: {
+          NODE_ENV: 'development',
+          DATABASE_URL: 'postgresql://app:secret-pg@127.0.0.1:5432/db',
+          TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
+          AUTH_PURGE_INTERVAL_MS: '6h',
         },
       },
     ];
@@ -542,5 +577,126 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
     assert.equal(formatted.includes('super-secret'), false);
     assert.equal(formatted.includes('password=abc'), false);
     assert.equal(formatted.includes('postgresql://[REDACTED]'), true);
+  });
+
+  it('F2: fires periodic purge scheduler when enabled, prevents overlaps, logs safely, skips when 0, and clears on shutdown', async () => {
+    mock.timers.enable({ apis: ['setInterval'] });
+
+    const logChunks: string[] = [];
+    const sink = new Writable({
+      write(chunk, _encoding, cb) {
+        logChunks.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    const testLogger = createLogger({ destination: sink });
+
+    // 1. Interval 0 disables scheduler completely
+    let disabledCalls = 0;
+    const disabledHandle = startAuthPurgeScheduler({
+      intervalMs: 0,
+      logger: testLogger,
+      runPurge: async () => {
+        disabledCalls += 1;
+        return { deletedSessions: 0, deletedMfaChallenges: 0, deletedRateLimitAttempts: 0 };
+      },
+    });
+    assert.equal(disabledHandle.active, false);
+    mock.timers.tick(60_000);
+    await Promise.resolve();
+    assert.equal(disabledCalls, 0);
+
+    // 2. Fires when enabled, prevents overlapping runs, and logs deleted counts / safe error only
+    let callCount = 0;
+    let resolveSlowRun!: (value: {
+      deletedSessions: number;
+      deletedMfaChallenges: number;
+      deletedRateLimitAttempts: number;
+    }) => void;
+
+    const scheduler = startAuthPurgeScheduler({
+      intervalMs: 1_000,
+      logger: testLogger,
+      runPurge: async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return await new Promise((resolveDone) => {
+            resolveSlowRun = resolveDone;
+          });
+        }
+        const secretErr = new Error('postgresql://app:do-not-leak@127.0.0.1:5432/db details');
+        secretErr.name = 'DatabasePurgeError';
+        (secretErr as Error & { code: string }).code = '57P01';
+        throw secretErr;
+      },
+    });
+    assert.equal(scheduler.active, true);
+
+    // Tick twice while run #1 is still pending -> overlap must be skipped
+    mock.timers.tick(1_000);
+    assert.equal(callCount, 1);
+    mock.timers.tick(1_000);
+    assert.equal(callCount, 1);
+
+    resolveSlowRun({
+      deletedSessions: 3,
+      deletedMfaChallenges: 2,
+      deletedRateLimitAttempts: 5,
+    });
+    await new Promise<void>((r) => setImmediate(r));
+
+    // Tick #3 triggers failure path -> logs only safe error metadata
+    mock.timers.tick(1_000);
+    await new Promise<void>((r) => setImmediate(r));
+    assert.equal(callCount, 2);
+
+    // 3. Shutdown handler clears interval so subsequent ticks never fire
+    const exitCodes: number[] = [];
+    const shutdown = createShutdownHandler({
+      server: {
+        close(cb) {
+          cb?.();
+          return this as never;
+        },
+        closeAllConnections() {},
+      },
+      closeDatabase: async () => {},
+      stopPurgeScheduler: () => scheduler.stop(),
+      exit: (code) => exitCodes.push(code),
+      log: () => {},
+      logError: () => {},
+    });
+    await shutdown('SIGTERM');
+    assert.deepEqual(exitCodes, [0]);
+
+    mock.timers.tick(5_000);
+    await new Promise<void>((r) => setImmediate(r));
+    assert.equal(callCount, 2);
+
+    const rawLogText = logChunks.join('');
+    assert.equal(rawLogText.includes('do-not-leak'), false);
+    assert.equal(rawLogText.includes('postgresql://'), false);
+
+    const entries = rawLogText
+      .split(/\r?\n/)
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.equal(entries.length, 2);
+    assert.deepEqual(
+      {
+        event: entries[0]?.event,
+        deletedSessions: entries[0]?.deletedSessions,
+        deletedMfaChallenges: entries[0]?.deletedMfaChallenges,
+        deletedRateLimitAttempts: entries[0]?.deletedRateLimitAttempts,
+      },
+      {
+        event: 'auth_purge_completed',
+        deletedSessions: 3,
+        deletedMfaChallenges: 2,
+        deletedRateLimitAttempts: 5,
+      }
+    );
+    assert.equal(entries[1]?.event, 'auth_purge_failed');
+    assert.deepEqual(entries[1]?.err, { name: 'DatabasePurgeError', code: '57P01' });
   });
 });
