@@ -2,6 +2,7 @@ import type { Server } from 'node:http';
 import { closeDb, setPoolErrorLogger } from '@hadeer/db';
 import { loadEnv, validateBootEnv } from './config/env.js';
 import { logger } from './logger.js';
+import { startAuditVerifyScheduler } from './security/audit-verify-scheduler.js';
 import { startAuthPurgeScheduler } from './security/purge-scheduler.js';
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
@@ -12,6 +13,7 @@ export interface ShutdownLifecycleDeps {
   };
   closeDatabase: () => Promise<void>;
   stopPurgeScheduler?: () => void;
+  stopAuditVerifyScheduler?: () => void;
   exit: (code: number) => void;
   timeoutMs?: number;
   log?: (message: string) => void;
@@ -69,6 +71,7 @@ export function createShutdownHandler(deps: ShutdownLifecycleDeps) {
     }
 
     deps.stopPurgeScheduler?.();
+    deps.stopAuditVerifyScheduler?.();
 
     const timeoutHandle = setTimeout(() => {
       timedOut = true;
@@ -144,10 +147,16 @@ export async function startServer(): Promise<Server> {
     logger,
   });
 
+  const auditVerifyScheduler = startAuditVerifyScheduler({
+    intervalMs: envConfig.auditVerifyIntervalMs,
+    logger,
+  });
+
   const shutdown = createShutdownHandler({
     server,
     closeDatabase: closeDb,
     stopPurgeScheduler: () => purgeScheduler.stop(),
+    stopAuditVerifyScheduler: () => auditVerifyScheduler.stop(),
     exit: (code) => process.exit(code),
   });
 

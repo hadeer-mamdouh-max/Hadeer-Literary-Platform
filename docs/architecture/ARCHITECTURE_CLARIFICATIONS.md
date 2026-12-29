@@ -271,7 +271,7 @@ Every field type defined in Baseline §4.1 (`CONSOLIDATED_ARCHITECTURE_BASELINE.
 
 1. Advisory lock key: decided and implemented. The key is the first 8 bytes of SHA-256('audit_ledger') (448cbc423041b264) read as a big-endian signed 64-bit integer, giving 4939529883782066788. audit_append takes pg_advisory_xact_lock on that key inside the transaction.
 2. Hash format constraints: decided and implemented. previous_hash and current_hash are constrained to ^[0-9a-f]{64}$; the genesis value of 64 zeros passes, uppercase hex and short values are rejected.
-3. **Sensitive Data Exclusion (`AIR-09`)**: Runtime/domain validation rules ensuring secrets (`password_hash`, `totp_secret_encrypted`, tokens) are stripped before passing `payload_snapshot` to the audit function. **Status: Deferred to Phase 4** — not implemented or tested in Phase 3 (callers must currently pass pre-sanitized payloads).
+3. **Sensitive Data Exclusion (`AIR-09`)**: Runtime/domain validation rules ensuring secrets (`password_hash`, `totp_secret_encrypted`, tokens) are stripped before passing `payload_snapshot` to the audit function. **Status: Implemented in uncommitted working tree (post-`e654da9`)** — see Section 6 (`P4-04`) below; live PostgreSQL 16 persistence verification remains `NOT VERIFIED (awaiting local TEST_PG_ADMIN_URL run)`.
 
 ---
 
@@ -306,8 +306,63 @@ Future `audit_ledger` implementation must include at least one deterministic aud
 
 ### 5.3 Implementation Details Still Requiring Specification
 
-- **Status — Periodic Audit Verification Scheduler & External Head-Hash Anchoring (`AIR-04`)**: **Deferred to Phase 4** — not implemented, scheduled, or runtime-tested in Phase 3 (`public.audit_verify_chain()` and `verifyAuditLedgerInternal` provide manual internal chain verification only).
+- **Status — Periodic Audit Verification Scheduler & External Head-Hash Anchoring (`AIR-04`)**: The periodic read-only verification scheduler (`apps/api/src/security/audit-verify-scheduler.ts`, calling `verifyAuditLedgerInternal` on configurable `AUDIT_VERIFY_INTERVAL_MS`) is **implemented in the uncommitted working tree (post-`e654da9`)** and unit-tested with fake timers. **External head-hash anchoring (`P4-03`) remains `OPEN`** and unimplemented.
 - **Execution Cadence & Trigger**: Whether verification runs via an internal scheduler / `job_queue` recurring task or an external cron/systemd timer, and exact verification frequency (e.g., hourly, daily).
 - **Scale & Incremental Checkpointing Strategy**: At large ledger volumes, whether a full scan from genesis runs daily while an incremental check runs more frequently against a signed checkpoint (without relaxing periodic full-chain verification).
 - **Alert Sink & Runbook**: Target notification channel (operational alert webhook, admin dashboard status, incident escalation) and lock-down response procedure if verification detects a mismatch.
 - Verification function boundary: decided. audit_verify_chain stays SECURITY INVOKER, owned by migrator, with EXECUTE revoked from PUBLIC and granted to app; it reads the ledger with app's SELECT privilege. app also keeps EXECUTE on audit_build_preimage, which is IMMUTABLE, touches no data and only serialises its arguments. Converting the verifier to SECURITY DEFINER was rejected because it would widen the privilege surface for a read-only check.
+
+---
+
+## 6. Phase 4 Security, Recovery & Audit Hardening Clarifications
+
+The following entries record Phase 4 architectural clarifications and open operational boundaries derived directly from the repository state (committed `master` at `e654da9` plus uncommitted Phase 4 Batch 2 additions in the working tree).
+
+### `P4-01` — Exclusion of Static Emergency Backup Codes
+
+- **Decision**: Static single-use emergency backup codes are not implemented in Phase 4.
+- **Reasoning**:
+  - TOTP MFA (`apps/api/src/services/auth.service.ts`) covers normal multi-factor authentication.
+  - Persisting an additional bank of static recovery digests widens the authentication storage and misuse attack surface.
+  - Host-level offline recovery via `admin:mfa-reset` (`p4_3`) serves as the authoritative break-glass mechanism of last resort without creating HTTP or stored-code exposure.
+- **Source Reference**: [`docs/architecture/PHASE_0_BLUEPRINT.md`](PHASE_0_BLUEPRINT.md), §8.2, Layer 1.
+- **Review Date**: `2026-12-28`
+- **Status**: **Approved & Reflected in Code** (emergency backup codes omitted by design on `master` at `e654da9` and in uncommitted Batch 2 working tree).
+
+### `P4-02` — Break-Glass Recovery Authority & Key Material (`admin:mfa-reset`)
+
+- **Decision**: The Phase 4 `p4_3` break-glass CLI (`npm run admin:mfa-reset`, compiled from `apps/api/src/cli/admin-mfa-reset.ts`) executes exclusively as a server-side CLI without HTTP routes or browser surface, connects through PostgreSQL `DATABASE_URL` (`app` role), requires explicit `--email` or `--user-id` targeting plus `--yes` confirmation, reads passwords solely from `stdin`, and reuses the existing `TOTP_ENCRYPTION_KEY` mechanism rather than introducing `APP_MASTER_KEY` or any secondary encryption key. Initial credential provisioning for newly SQL-bootstrapped accounts uses a separate two-step CLI (`npm run admin:set-password`, compiled from `apps/api/src/cli/admin-set-password.ts`) that rejects accounts already having a non-NULL `password_hash`.
+- **Reasoning**: Reusing the established `TOTP_ENCRYPTION_KEY` configuration avoids dual key-custody systems (`APP_MASTER_KEY`), while separating initial provisioning (`admin:set-password`) from emergency reset (`admin:mfa-reset`) preserves clear audit attribution (`auth.breakglass.*` events vs. initial provisioning).
+- **Source Reference**: [`docs/architecture/PHASE_0_BLUEPRINT.md`](PHASE_0_BLUEPRINT.md), §8.2, Layer 2 (lines 528–533).
+- **Review Date**: `2026-12-28`
+- **Status**: **Implemented in Uncommitted Working Tree (post-`e654da9`)** — unit-tested cleanly (`npm test` passing); live PostgreSQL 16 E2E and bootstrap persisted credential verification **`NOT VERIFIED (awaiting local TEST_PG_ADMIN_URL run)`**.
+
+### `P4-03` — AIR-04 External Head-Hash Anchor Options
+
+- **Decision**: **UNRESOLVED (`OPEN`)**. The internal read-only ledger verification scheduler (`apps/api/src/security/audit-verify-scheduler.ts` calling `verifyAuditLedgerInternal`) is implemented in the uncommitted working tree, while anchoring `audit_ledger.headHash` outside PostgreSQL remains open and is intentionally neither selected nor implemented in code yet.
+- **Options Comparison**:
+
+| Option | Tamper Resistance | Operational Complexity | Cost & Availability | Trust Assumptions | Recovery & Verification |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **1. WORM / Immutable Object Storage (e.g., S3 / R2 Object Lock)** | High once written in compliance/governance retention mode; resilient against database superuser ledger rewrites | Low–moderate (signed scheduled upload per verified checkpoint + retention bucket lifecycle policy) | Very low marginal storage cost; inherits cloud object store multi-AZ availability | Trusts cloud IAM separation preventing the DB/app host from deleting/overwriting locked objects | Compare latest immutable checkpoint `last_sequence` + `head_hash` against `audit_verify_chain()` output |
+| **2. External Timestamping / Anchoring Service (RFC 3161 TSA or Append-Only Log)** | Very high cryptographic non-repudiation of hash existence at time $t$ | Moderate (outbound TSA HTTP client, retry queue, certificate/receipt archiving & verification tooling) | Depends on external TSA SLA / rate quotas; requires resilient queuing during TSA outages | Trusts TSA signing hierarchy or third-party log operator neutrality | Verify signed timestamp receipt over periodic `head_hash` digests offline alongside `audit_verify_chain()` |
+| **3. Separately Administered Security / Monitoring Sink (Write-Only SIEM / Log Archive)** | High if log sink enforces append-only ingestion under separate administrative credentials | Low if integrated with existing JSON log shipper; moderate if dedicated ingest endpoint & retention rules are added | Low–moderate depending on log retention volume and managed SIEM pricing | Trusts separation of duties between app DB admins and security log custodians | Query external log sink for last recorded `{ lastSequence, headHash }` prior to incident and cross-check DB chain |
+
+- **Reasoning**: Comparing immutable object locks, external cryptographic timestamping, and segregated security log sinks preserves vendor flexibility prior to production deployment while making the residual PostgreSQL table-owner/superuser threat boundary explicit per AIR-04.
+- **Source Reference**: [`docs/architecture/CONSOLIDATED_ARCHITECTURE_BASELINE.md`](CONSOLIDATED_ARCHITECTURE_BASELINE.md), §7 (`AIR-04`), and `ARCHITECTURE_CLARIFICATIONS.md` §5.3.
+- **Review Date**: `2026-12-28`
+- **Status**: **`OPEN`** — external head-hash anchor not selected or implemented.
+
+### `P4-04` — AIR-09 Centralized Audit Payload Sanitisation
+
+- **Decision**: Unconditional audit payload sanitisation (`sanitizeAuditPayload` in `packages/db/src/audit.ts`) runs inside `appendAuditEvent` before serialising `$6::jsonb` to PostgreSQL `public.audit_append(...)`.
+- **Implemented Enforcement & Guarantees**:
+  - Recursively walks nested objects and arrays without mutating the caller's input `payloadSnapshot` object.
+  - Uses case-insensitive normalized key matching (`key.replace(/[^a-zA-Z0-9]/g, '').toLowerCase()`) covering `camelCase`, `snake_case`, and `kebab-case`, stripping matched sensitive keys before persistence and hashing.
+  - Covers password fields/hashes (`password`, `newPassword`, `currentPassword`, `passwordHash`, `passwd`, `passphrase`), TOTP secrets/codes/URIs (`totpSecret`, `totpSecretEncrypted`, `pendingSecretEncrypted`, `secretBase32`, `otpSecret`, `totpCode`, `otpCode`, `mfaCode`, `provisioningUri`, `manualEntryKey`), session/challenge/auth/cookie credentials (`sessionToken`, `rawSessionToken`, `sessionTokenHash`, `challengeToken`, `mfaChallengeToken`, `accessToken`, `refreshToken`, `idToken`, `authToken`, `bearerToken`, `authorization`, `cookie`, `setCookie`), CSRF tokens (`csrfToken`, `csrfTokenHash`, `xCsrfToken`), recovery/backup codes (`recoveryCode`, `recoveryCodes`, `backupCode`, `backupCodes`), encryption/signing keys (`encryptionKey`, `totpEncryptionKey`, `totpEncryptionKeyPrevious`, `privateKey`, `signingKey`, `apiKey`, `xApiKey`, `clientSecret`, `jwtSecret`, `masterKey`, `appMasterKey`), payment card fields (`cardNumber`, `creditCard`, `creditCardNumber`, `cvv`, `cvc`, `cardCvv`, `cardCvc`), and exact standalone `secret` / `token` identifiers.
+  - Avoids bare substring matching so non-sensitive metadata (`stage`, `reason`, `role`, `entityId`, `sessionId`, `tokenType`, `tokenCount`) and all existing D-03 deterministic test vectors are preserved intact.
+  - Sanitisation runs prior to JSONB serialisation passed to `public.audit_append(...)`, guaranteeing `payload_snapshot` and its SHA-256 preimage hash are computed from the identical sanitised payload.
+- **Reasoning**: Performing recursive whole-key normalisation inside the single shared `appendAuditEvent` boundary prevents unsanitised secrets from ever entering `audit_ledger` while preserving full hash-chain consistency.
+- **Source Reference**: [`docs/architecture/CONSOLIDATED_ARCHITECTURE_BASELINE.md`](CONSOLIDATED_ARCHITECTURE_BASELINE.md), §7 (`AIR-09`).
+- **Review Date**: `2026-12-28`
+- **Status**: **Implemented in Uncommitted Working Tree (post-`e654da9`)** — unit-tested through `appendAuditEvent` (`packages/db/tests/audit-sanitisation.unit.test.ts`, passing); live PostgreSQL 16 persistence verification **`NOT VERIFIED (awaiting local TEST_PG_ADMIN_URL run)`**.

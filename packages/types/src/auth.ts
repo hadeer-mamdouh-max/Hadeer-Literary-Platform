@@ -95,7 +95,7 @@ export const ROLE_CAPABILITIES: Record<PlatformRole, readonly Capability[]> = {
 export const PLATFORM_OWNER_CAPABILITIES: readonly Capability[] = CAPABILITIES;
 
 /**
- * Authoritative Authentication audit event registry (Batch C D1).
+ * Authoritative Authentication audit event registry (Batch C D1 + Phase 4 p4_3).
  */
 export const AUTH_AUDIT_EVENTS = {
   LOGIN_SUCCEEDED: 'auth.login.succeeded',
@@ -103,6 +103,9 @@ export const AUTH_AUDIT_EVENTS = {
   TOTP_ENABLED: 'auth.totp.enabled',
   TOTP_DISABLED: 'auth.totp.disabled',
   SESSION_REVOKED: 'auth.session.revoked',
+  BREAKGLASS_PASSWORD_RESET: 'auth.breakglass.password_reset',
+  BREAKGLASS_TOTP_DISABLED: 'auth.breakglass.totp_disabled',
+  BREAKGLASS_SESSIONS_REVOKED: 'auth.breakglass.sessions_revoked',
 } as const;
 
 export type AuthAuditEvent = (typeof AUTH_AUDIT_EVENTS)[keyof typeof AUTH_AUDIT_EVENTS];

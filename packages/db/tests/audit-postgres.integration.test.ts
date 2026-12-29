@@ -649,14 +649,33 @@ describe.skipIf(!ADMIN_URL)(
         migratorPool.query('DELETE FROM public.users WHERE id = $1', [staffUserId])
       ).rejects.toMatchObject({ code: '23503' });
 
-      // 9. Out-of-band tamper simulation via table owner (migrator) is detected by audit_verify_chain()
-      await migratorPool.query(
-        `UPDATE public.audit_ledger SET action = 'TAMPERED_ACTION' WHERE sequence_number = $1`,
+      // 9. Out-of-band tamper simulation via table owner (migrator) is detected by audit_verify_chain(),
+      // then restored so subsequent clean-chain assertions remain order-independent.
+      const originalRowRes = await migratorPool.query<{ action: string }>(
+        'SELECT action FROM public.audit_ledger WHERE sequence_number = $1',
         [first.sequenceNumber]
       );
-      const tamperedVerify = await verifyAuditLedgerInternal(appPool);
-      expect(tamperedVerify.isValid).toBe(false);
-      expect(tamperedVerify.brokenSequence).toBe(first.sequenceNumber);
+      const originalAction = originalRowRes.rows[0]?.action;
+      expect(originalAction).toBe(first.action);
+
+      try {
+        await migratorPool.query(
+          `UPDATE public.audit_ledger SET action = 'TAMPERED_ACTION' WHERE sequence_number = $1`,
+          [first.sequenceNumber]
+        );
+        const tamperedVerify = await verifyAuditLedgerInternal(appPool);
+        expect(tamperedVerify.isValid).toBe(false);
+        expect(tamperedVerify.brokenSequence).toBe(first.sequenceNumber);
+      } finally {
+        await migratorPool.query(
+          'UPDATE public.audit_ledger SET action = $2 WHERE sequence_number = $1',
+          [first.sequenceNumber, originalAction]
+        );
+      }
+
+      const restoredVerify = await verifyAuditLedgerInternal(appPool);
+      expect(restoredVerify.isValid).toBe(true);
+      expect(restoredVerify.brokenSequence).toBeNull();
     });
 
     it('enforces N-01 / D-01 effective table privilege matrix for app across Batch 1, Batch B, and Batch C tables', async () => {
@@ -1104,6 +1123,74 @@ describe.skipIf(!ADMIN_URL)(
       await expect(appPool.query('DELETE FROM public.mfa_challenges')).rejects.toMatchObject({
         code: '42501',
       });
+    });
+
+    it('AIR-09: sanitises denied secret categories via shared appendAuditEvent and preserves hash consistency in PostgreSQL 16', async () => {
+      const client = await appPool.connect();
+      let insertedSeq: bigint;
+      try {
+        await client.query('BEGIN');
+        const originalPayload = {
+          stage: 'air09_pg_check',
+          reason: 'sanitisation_verification',
+          role: 'ADMIN',
+          entityId: 'staff-001',
+          sessionId: 'session-public-id',
+          tokenType: 'session',
+          tokenCount: 1,
+          password: 'PG_SECRET_PASSWORD',
+          passwordHash: 'PG_SECRET_HASH',
+          totp_secret_encrypted: 'PG_SECRET_TOTP',
+          'x-csrf-token': 'PG_SECRET_CSRF',
+          recoveryCodes: ['PG_SECRET_RECOVERY'],
+          encryptionKey: 'PG_SECRET_KEY',
+          nested: {
+            tokenType: 'nested_safe',
+            accessToken: 'PG_SECRET_ACCESS',
+            'mfa-code': '987654',
+          },
+          items: [{ reason: 'safe_item', cookie: 'PG_SECRET_COOKIE', tokenCount: 3 }],
+        };
+
+        const appended = await appendAuditEvent(client, {
+          actorUserId: null,
+          actorType: 'SYSTEM_INTERNAL',
+          action: 'AIR09_PG_TEST',
+          entityType: 'audit_ledger',
+          entityId: 'air09-pg',
+          payloadSnapshot: originalPayload,
+        });
+        insertedSeq = appended.sequenceNumber;
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+
+      const persistedRes = await appPool.query<{ payload_snapshot: Record<string, unknown> }>(
+        'SELECT payload_snapshot FROM public.audit_ledger WHERE sequence_number = $1',
+        [insertedSeq.toString()]
+      );
+      const persisted = persistedRes.rows[0]!.payload_snapshot;
+      const persistedJson = JSON.stringify(persisted);
+      expect(persistedJson).not.toContain('PG_SECRET_');
+      expect(persistedJson).not.toContain('987654');
+      expect(persisted).toEqual({
+        stage: 'air09_pg_check',
+        reason: 'sanitisation_verification',
+        role: 'ADMIN',
+        entityId: 'staff-001',
+        sessionId: 'session-public-id',
+        tokenType: 'session',
+        tokenCount: 1,
+        nested: { tokenType: 'nested_safe' },
+        items: [{ reason: 'safe_item', tokenCount: 3 }],
+      });
+
+      const verifyRes = await verifyAuditLedgerInternal(appPool);
+      expect(verifyRes.isValid).toBe(true);
     });
   }
 );

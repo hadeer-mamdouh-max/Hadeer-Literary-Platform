@@ -661,3 +661,96 @@ export async function disableTotpForUser(executor: QueryExecutor, userId: string
     [userId]
   );
 }
+
+/**
+ * Locks and returns a `public.users` auth record inside an open transaction (`FOR UPDATE`).
+ */
+export async function lockAuthUserById(
+  executor: QueryExecutor,
+  userId: string
+): Promise<AuthUserRow | null> {
+  const res = await executor.query<RawUserRecord>(
+    `SELECT
+       u.id,
+       u.email,
+       u.person_id,
+       u.user_type,
+       u.account_status,
+       u.password_hash,
+       u.totp_secret_encrypted,
+       EXISTS (
+         SELECT 1 FROM public.platform_owner po WHERE po.user_id = u.id
+       ) AS is_platform_owner,
+       COALESCE(
+         (SELECT array_agg(ur.role_id ORDER BY ur.role_id)
+          FROM public.user_roles ur
+          WHERE ur.user_id = u.id),
+         ARRAY[]::text[]
+       ) AS roles
+     FROM public.users u
+     WHERE u.id = $1
+     LIMIT 1
+     FOR UPDATE`,
+    [userId]
+  );
+
+  const row = res.rows[0];
+  if (!row) {
+    return null;
+  }
+
+  return {
+    id: row.id,
+    email: row.email,
+    personId: row.person_id,
+    userType: row.user_type,
+    accountStatus: row.account_status,
+    passwordHash: row.password_hash,
+    totpSecretEncrypted: row.totp_secret_encrypted,
+    isPlatformOwner: row.is_platform_owner,
+    roles: row.roles ?? [],
+  };
+}
+
+export async function updateUserPasswordHash(
+  executor: QueryExecutor,
+  userId: string,
+  passwordHash: string
+): Promise<void> {
+  await executor.query(
+    `UPDATE public.users
+     SET password_hash = $2, updated_at = now()
+     WHERE id = $1`,
+    [userId, passwordHash]
+  );
+}
+
+export async function revokeAllActiveUserSessions(
+  executor: QueryExecutor,
+  userId: string
+): Promise<string[]> {
+  const res = await executor.query<{ id: string }>(
+    `UPDATE public.user_sessions
+     SET revoked_at = now()
+     WHERE user_id = $1
+       AND revoked_at IS NULL
+     RETURNING id`,
+    [userId]
+  );
+  return res.rows.map((row) => row.id);
+}
+
+export async function consumePendingMfaChallengesForUser(
+  executor: QueryExecutor,
+  userId: string
+): Promise<number> {
+  const res = await executor.query<{ id: string }>(
+    `UPDATE public.mfa_challenges
+     SET consumed_at = now()
+     WHERE user_id = $1
+       AND consumed_at IS NULL
+     RETURNING id`,
+    [userId]
+  );
+  return res.rows.length;
+}

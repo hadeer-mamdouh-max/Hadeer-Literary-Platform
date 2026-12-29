@@ -21,7 +21,11 @@
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "maintenance:purge": "npm run maintenance:purge --workspace=@hadeer/db"
+    "maintenance:purge": "npm run maintenance:purge --workspace=@hadeer/db",
+    "admin:mfa-reset": "npm run admin:mfa-reset --workspace=@hadeer/api",
+    "admin:mfa-reset:dev": "npm run admin:mfa-reset:dev --workspace=@hadeer/api",
+    "admin:set-password": "npm run admin:set-password --workspace=@hadeer/api",
+    "admin:set-password:dev": "npm run admin:set-password:dev --workspace=@hadeer/api"
   },
   "devDependencies": {
     "@eslint/js": "^9.15.0",
