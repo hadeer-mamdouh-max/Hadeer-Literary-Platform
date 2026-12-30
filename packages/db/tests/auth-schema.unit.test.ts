@@ -54,6 +54,9 @@ describe('Batch C Auth Schema, Migration 0007, and Shared Contracts', () => {
       'auth.totp.enabled',
       'auth.totp.disabled',
       'auth.session.revoked',
+      'auth.breakglass.password_reset',
+      'auth.breakglass.totp_disabled',
+      'auth.breakglass.sessions_revoked',
     ]);
   });
 
@@ -99,6 +102,18 @@ describe('Batch C Auth Schema, Migration 0007, and Shared Contracts', () => {
     };
     expect(rootPkg.engines?.node).toBe('>=24.7.0');
     expect(rootPkg.scripts?.['maintenance:purge']).toBeTruthy();
+    expect(rootPkg.scripts?.['admin:mfa-reset']).toBe(
+      'node apps/api/dist/cli/admin-mfa-reset.js'
+    );
+    expect(rootPkg.scripts?.['admin:mfa-reset:dev']).toBe(
+      'node --import tsx apps/api/src/cli/admin-mfa-reset.ts'
+    );
+    expect(rootPkg.scripts?.['admin:set-password']).toBe(
+      'node apps/api/dist/cli/admin-set-password.js'
+    );
+    expect(rootPkg.scripts?.['admin:set-password:dev']).toBe(
+      'node --import tsx apps/api/src/cli/admin-set-password.ts'
+    );
 
     const envExample = readFileSync(resolve(REPO_ROOT, '.env.example'), 'utf8');
     const portLines = envExample.split(/\r?\n/).filter((line) => /^PORT=/.test(line.trim()));
@@ -107,6 +122,7 @@ describe('Batch C Auth Schema, Migration 0007, and Shared Contracts', () => {
     expect(envExample).toContain('TOTP_ENCRYPTION_KEY_PREVIOUS');
     expect(envExample).toContain('openssl rand -base64 32');
     expect(envExample).toContain('AUTH_PURGE_INTERVAL_MS');
+    expect(envExample).toContain('AUDIT_VERIFY_INTERVAL_MS');
   });
 
   it('keeps 0009 retention migration compliant with F3 auth_maintainer role, F4 1h challenge preservation, F6 CLI script, and F8 totp_ip scope', () => {

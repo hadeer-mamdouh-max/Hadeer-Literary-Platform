@@ -11,7 +11,11 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
     "test": "node --import tsx --test \"tests/*.test.ts\"",
     "test:pg": "node --import tsx --test --test-concurrency=1 \"tests/integration/*.test.ts\"",
-    "clean": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\""
+    "clean": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\"",
+    "admin:mfa-reset": "node dist/cli/admin-mfa-reset.js",
+    "admin:mfa-reset:dev": "tsx src/cli/admin-mfa-reset.ts",
+    "admin:set-password": "node dist/cli/admin-set-password.js",
+    "admin:set-password:dev": "tsx src/cli/admin-set-password.ts"
   },
   "dependencies": {
     "@hadeer/db": "*",

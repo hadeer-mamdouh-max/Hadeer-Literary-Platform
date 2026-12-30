@@ -1,13 +1,13 @@
 /**
  * @file packages/db/src/audit.ts
- * Database helpers, approved constants, and D-03 binary serialization utilities
+ * Database helpers, approved constants, AIR-09 payload sanitisation, and D-03 binary serialization utilities
  * for `public.audit_ledger`.
  *
- * Security boundaries (D-01 / D-03 / N-01 / AIR-04 / AIR-05):
+ * Security boundaries (D-01 / D-03 / N-01 / AIR-04 / AIR-05 / AIR-09):
  *   - Runtime `app` role holds SELECT only on `audit_ledger` and appends
  *     exclusively via `public.audit_append(...)` (`VOLATILE SECURITY DEFINER`).
- *   - AIR-09 secret exclusion rules remain pending approval: callers MUST pass
- *     only pre-sanitized `payloadSnapshot` objects without secrets or tokens.
+ *   - AIR-09 secret exclusion runs unconditionally inside `appendAuditEvent` before
+ *     JSONB persistence and in-database SHA-256 hashing.
  */
 
 import { createHash } from 'node:crypto';
@@ -51,15 +51,206 @@ export interface AuditAppendInput {
   entityId: string;
   /**
    * Caller-supplied JSONB payload snapshot.
-   *
-   * AIR-09 assumption: this helper passes `payloadSnapshot` directly to PostgreSQL without
-   * inventing recursive key filtering or silent stripping, because exact AIR-09 exclusion rules
-   * remain pending architecture approval. Callers must ensure no secrets, hashes, TOTP secrets,
-   * or session/payment credentials are included.
+   * Sanitised unconditionally for AIR-09 before PostgreSQL JSONB persistence and SHA-256 hashing.
    */
   payloadSnapshot?: Record<string, unknown>;
   ipAddress?: string | null;
   userAgent?: string | null;
+}
+
+/**
+ * Case-insensitive normalized sensitive field deny list for AIR-09.
+ * Matching strips non-alphanumeric separators (supporting camelCase, snake_case, kebab-case)
+ * and compares whole normalized field names so legitimate metadata like `tokenType` or `tokenCount`
+ * is preserved untouched.
+ */
+export const AUDIT_DENIED_PAYLOAD_KEYS = new Set<string>([
+  // Password fields and hashes
+  'password',
+  'newpassword',
+  'currentpassword',
+  'passwordhash',
+  'passwd',
+  'passphrase',
+  // TOTP secrets and verification codes / enrollment secrets
+  'totpsecret',
+  'totpsecretencrypted',
+  'pendingsecretencrypted',
+  'secretbase32',
+  'otpsecret',
+  'totpcode',
+  'otpcode',
+  'mfacode',
+  'provisioninguri',
+  'manualentrykey',
+  // Session, MFA challenge, auth, and cookie credentials
+  'sessiontoken',
+  'rawsessiontoken',
+  'sessiontokenhash',
+  'challengetoken',
+  'mfachallengetoken',
+  'accesstoken',
+  'refreshtoken',
+  'idtoken',
+  'authtoken',
+  'bearertoken',
+  'authorization',
+  'cookie',
+  'setcookie',
+  // CSRF tokens
+  'csrftoken',
+  'csrftokenhash',
+  'xcsrftoken',
+  // Recovery and backup codes
+  'recoverycode',
+  'recoverycodes',
+  'backupcode',
+  'backupcodes',
+  // Encryption and signing key material
+  'encryptionkey',
+  'totpencryptionkey',
+  'totpencryptionkeyprevious',
+  'privatekey',
+  'signingkey',
+  'apikey',
+  'xapikey',
+  'clientsecret',
+  'jwtsecret',
+  'masterkey',
+  'appmasterkey',
+  // Credit card credentials (Baseline AIR-09)
+  'cardnumber',
+  'creditcard',
+  'creditcardnumber',
+  'cvv',
+  'cvc',
+  'cardcvv',
+  'cardcvc',
+  // Exact standalone sensitive field identifiers (never used as substring patterns)
+  'secret',
+  'token',
+]);
+
+/**
+ * Exact normalized keys that are legitimate non-secret audit metadata and must remain
+ * intact even if their names end with a denied credential suffix (e.g., `tokenType`, `tokenCount`).
+ */
+export const AUDIT_SAFE_METADATA_ALLOWLIST = new Set<string>([
+  'tokentype',
+  'tokencount',
+  'sessionid',
+  'stage',
+  'reason',
+  'role',
+  'entityid',
+  'msg',
+]);
+
+/**
+ * Normalized credential/secret suffixes caught dynamically across camelCase, snake_case, and
+ * kebab-case when not explicitly allowlisted above (e.g., `userPassword`, `secretKey`, `apiSecret`).
+ */
+export const AUDIT_DENIED_PAYLOAD_SUFFIXES: readonly string[] = [
+  'password',
+  'passwordhash',
+  'passwd',
+  'passphrase',
+  'secret',
+  'secretkey',
+  'token',
+  'tokenhash',
+  'apikey',
+  'accesskey',
+  'privatekey',
+  'signingkey',
+  'encryptionkey',
+  'masterkey',
+  'cookie',
+  'credential',
+  'credentials',
+  'recoverycode',
+  'recoverycodes',
+  'backupcode',
+  'backupcodes',
+];
+
+function normalizeAuditPayloadKey(key: string): string {
+  return key.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+}
+
+export function isDeniedAuditPayloadKey(key: string): boolean {
+  const normalized = normalizeAuditPayloadKey(key);
+  if (AUDIT_DENIED_PAYLOAD_KEYS.has(normalized)) {
+    return true;
+  }
+  if (AUDIT_SAFE_METADATA_ALLOWLIST.has(normalized)) {
+    return false;
+  }
+  return AUDIT_DENIED_PAYLOAD_SUFFIXES.some((suffix) => normalized.endsWith(suffix));
+}
+
+function sanitizeAuditValue(value: unknown, seen: WeakSet<object>): unknown {
+  if (value === null || value === undefined) {
+    return value;
+  }
+
+  if (typeof value !== 'object') {
+    return value;
+  }
+
+  if (value instanceof Date) {
+    return value.toISOString();
+  }
+
+  if (seen.has(value)) {
+    throw new TypeError('Circular reference detected in audit payloadSnapshot');
+  }
+  seen.add(value);
+
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => {
+        const sanitizedItem = sanitizeAuditValue(item, seen);
+        return sanitizedItem === undefined ? null : sanitizedItem;
+      });
+    }
+
+    const source = value as Record<string, unknown>;
+    const sanitizedObject: Record<string, unknown> = {};
+
+    for (const [key, entryValue] of Object.entries(source)) {
+      if (isDeniedAuditPayloadKey(key)) {
+        continue;
+      }
+
+      if (entryValue === undefined || typeof entryValue === 'function' || typeof entryValue === 'symbol') {
+        continue;
+      }
+
+      const sanitizedChild = sanitizeAuditValue(entryValue, seen);
+      if (sanitizedChild !== undefined) {
+        sanitizedObject[key] = sanitizedChild;
+      }
+    }
+
+    return sanitizedObject;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
+ * Recursively creates a non-mutating copy of `payloadSnapshot` with all AIR-09 denied keys stripped
+ * prior to JSON serialisation, PostgreSQL SHA-256 preimage hashing, and storage.
+ */
+export function sanitizeAuditPayload(
+  payload: Record<string, unknown> | undefined
+): Record<string, unknown> {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return {};
+  }
+
+  return sanitizeAuditValue(payload, new WeakSet<object>()) as Record<string, unknown>;
 }
 
 export interface AuditPreimageTextFields {
@@ -232,6 +423,9 @@ export async function appendAuditEvent(
   executor: QueryExecutor,
   input: AuditAppendInput
 ): Promise<AuditLedger> {
+  const sanitizedPayload = sanitizeAuditPayload(input.payloadSnapshot);
+  const serializedSanitizedPayload = JSON.stringify(sanitizedPayload);
+
   const result = await executor.query<RawAuditRow>(
     `SELECT * FROM public.audit_append(
       $1::uuid,
@@ -249,7 +443,7 @@ export async function appendAuditEvent(
       input.action,
       input.entityType,
       input.entityId,
-      JSON.stringify(input.payloadSnapshot ?? {}),
+      serializedSanitizedPayload,
       input.ipAddress ?? null,
       input.userAgent ?? null,
     ]

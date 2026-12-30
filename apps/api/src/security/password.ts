@@ -148,8 +148,32 @@ export async function runDummyPasswordVerification(plaintext: string): Promise<v
   });
 }
 
+export const MIN_PASSWORD_LENGTH = 12;
+export const MAX_PASSWORD_LENGTH = 1024;
+
+/**
+ * Validates newly provisioned or reset staff/owner passwords before hashing.
+ * Never includes the plaintext password in thrown errors.
+ */
+export function validatePasswordPolicy(plaintext: string): void {
+  if (typeof plaintext !== 'string' || plaintext.trim().length === 0) {
+    throw new Error('Password must not be empty or whitespace-only.');
+  }
+
+  if (plaintext.includes('\0')) {
+    throw new Error('Password must not contain NUL bytes.');
+  }
+
+  if (plaintext.length < MIN_PASSWORD_LENGTH || plaintext.length > MAX_PASSWORD_LENGTH) {
+    throw new Error(
+      `Password length must be between ${MIN_PASSWORD_LENGTH} and ${MAX_PASSWORD_LENGTH} characters.`
+    );
+  }
+}
+
 export const passwordVerifier = {
   hashPassword,
   verifyPassword,
   runDummyPasswordVerification,
+  validatePasswordPolicy,
 };

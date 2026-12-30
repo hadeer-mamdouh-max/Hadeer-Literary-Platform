@@ -9,11 +9,13 @@ import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import {
   assertArgon2Supported,
+  DEFAULT_AUDIT_VERIFY_INTERVAL_MS,
   DEFAULT_AUTH_PURGE_INTERVAL_MS,
   validateBootEnv,
 } from '../src/config/env.js';
 import { createShutdownHandler, formatSafeError } from '../src/index.js';
 import { createLogger } from '../src/logger.js';
+import { startAuditVerifyScheduler } from '../src/security/audit-verify-scheduler.js';
 import { startAuthPurgeScheduler } from '../src/security/purge-scheduler.js';
 
 const execFileAsync = promisify(execFile);
@@ -93,6 +95,7 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
     assert.equal(Buffer.compare(valid.totpEncryptionKeyPrevious, Buffer.alloc(32, 8)), 0);
     assert.equal(valid.trustProxy, 1);
     assert.equal(valid.authPurgeIntervalMs, DEFAULT_AUTH_PURGE_INTERVAL_MS);
+    assert.equal(valid.auditVerifyIntervalMs, DEFAULT_AUDIT_VERIFY_INTERVAL_MS);
 
     const disabledInProd = validateBootEnv({
       NODE_ENV: 'production',
@@ -100,8 +103,10 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
       CORS_ORIGIN: 'https://hadeer.example.com',
       TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
       AUTH_PURGE_INTERVAL_MS: '0',
+      AUDIT_VERIFY_INTERVAL_MS: '0',
     });
     assert.equal(disabledInProd.authPurgeIntervalMs, 0);
+    assert.equal(disabledInProd.auditVerifyIntervalMs, 0);
 
     const testEnv = validateBootEnv({
       NODE_ENV: 'test',
@@ -112,6 +117,7 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
     assert.equal(testEnv.secureCookies, false);
     assert.deepEqual(testEnv.trustProxy, ['127.0.0.1', '10.0.0.0/8', '::1']);
     assert.equal(testEnv.authPurgeIntervalMs, 0);
+    assert.equal(testEnv.auditVerifyIntervalMs, 0);
 
     assert.throws(() => assertArgon2Supported(undefined), /Node >=24\.7\.0.*crypto\.argon2/i);
 
@@ -262,6 +268,22 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
           DATABASE_URL: 'postgresql://app:secret-pg@127.0.0.1:5432/db',
           TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
           AUTH_PURGE_INTERVAL_MS: '6h',
+        },
+      },
+      {
+        env: {
+          NODE_ENV: 'development',
+          DATABASE_URL: 'postgresql://app:secret-pg@127.0.0.1:5432/db',
+          TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
+          AUDIT_VERIFY_INTERVAL_MS: '-5',
+        },
+      },
+      {
+        env: {
+          NODE_ENV: 'development',
+          DATABASE_URL: 'postgresql://app:secret-pg@127.0.0.1:5432/db',
+          TOTP_ENCRYPTION_KEY: VALID_TOTP_KEY_B64,
+          AUDIT_VERIFY_INTERVAL_MS: 'not-an-int',
         },
       },
     ];
@@ -698,5 +720,171 @@ describe('API Runtime Hardening (Env, Entrypoint, Shutdown)', () => {
     );
     assert.equal(entries[1]?.event, 'auth_purge_failed');
     assert.deepEqual(entries[1]?.err, { name: 'DatabasePurgeError', code: '57P01' });
+  });
+
+  it('AIR-04: invokes audit verifier, respects 0, skips overlaps, unrefs/clears on shutdown, and logs tamper/error loudly', async () => {
+    mock.timers.enable({ apis: ['setInterval'] });
+
+    const originalSetInterval = globalThis.setInterval;
+    let unrefCalled = false;
+    mock.method(
+      globalThis,
+      'setInterval',
+      ((...args: Parameters<typeof setInterval>) => {
+        const handle = originalSetInterval(...args);
+        if (handle && typeof handle === 'object' && typeof handle.unref === 'function') {
+          const origUnref = handle.unref.bind(handle);
+          handle.unref = () => {
+            unrefCalled = true;
+            return origUnref();
+          };
+        }
+        return handle;
+      }) as typeof setInterval
+    );
+
+    const logChunks: string[] = [];
+    const sink = new Writable({
+      write(chunk, _encoding, cb) {
+        logChunks.push(chunk.toString('utf8'));
+        cb();
+      },
+    });
+    const testLogger = createLogger({ destination: sink });
+
+    // 1. Interval 0 disables scheduler completely
+    let disabledCalls = 0;
+    const disabledHandle = startAuditVerifyScheduler({
+      intervalMs: 0,
+      logger: testLogger,
+      runVerify: async () => {
+        disabledCalls += 1;
+        return {
+          isValid: true,
+          checkedCount: 0n,
+          firstSequence: null,
+          lastSequence: null,
+          headHash: null,
+          brokenSequence: null,
+          failureReason: null,
+        };
+      },
+    });
+    assert.equal(disabledHandle.active, false);
+    mock.timers.tick(60_000);
+    await Promise.resolve();
+    assert.equal(disabledCalls, 0);
+
+    // 2. Fires verifier, skips overlaps, and logs valid / tamper / exception cleanly
+    let callCount = 0;
+    let resolveSlowRun!: (value: {
+      isValid: boolean;
+      checkedCount: bigint;
+      firstSequence: bigint | null;
+      lastSequence: bigint | null;
+      headHash: string | null;
+      brokenSequence: bigint | null;
+      failureReason: string | null;
+    }) => void;
+
+    const scheduler = startAuditVerifyScheduler({
+      intervalMs: 2_000,
+      logger: testLogger,
+      runVerify: async () => {
+        callCount += 1;
+        if (callCount === 1) {
+          return await new Promise((resolveDone) => {
+            resolveSlowRun = resolveDone;
+          });
+        }
+        if (callCount === 2) {
+          return {
+            isValid: false,
+            checkedCount: 12n,
+            firstSequence: 1n,
+            lastSequence: 12n,
+            headHash: 'a'.repeat(64),
+            brokenSequence: 9n,
+            failureReason: 'current_hash mismatch at sequence_number 9',
+          };
+        }
+        const secretErr = new Error('postgresql://app:audit-secret@127.0.0.1:5432/db');
+        secretErr.name = 'AuditVerifyConnectionError';
+        (secretErr as Error & { code: string }).code = '08006';
+        throw secretErr;
+      },
+    });
+    assert.equal(scheduler.active, true);
+    assert.equal(unrefCalled, true);
+
+    // Tick #1 + overlapping Tick #2 while #1 is still running
+    mock.timers.tick(2_000);
+    assert.equal(callCount, 1);
+    mock.timers.tick(2_000);
+    assert.equal(callCount, 1);
+
+    resolveSlowRun({
+      isValid: true,
+      checkedCount: 10n,
+      firstSequence: 1n,
+      lastSequence: 10n,
+      headHash: '0'.repeat(64),
+      brokenSequence: null,
+      failureReason: null,
+    });
+    await new Promise<void>((r) => setImmediate(r));
+
+    // Call #2 -> integrity tamper alert (fatal level 60)
+    mock.timers.tick(2_000);
+    await new Promise<void>((r) => setImmediate(r));
+    assert.equal(callCount, 2);
+
+    // Call #3 -> exception caught & logged safely (error level 50, zero secret leak)
+    mock.timers.tick(2_000);
+    await new Promise<void>((r) => setImmediate(r));
+    assert.equal(callCount, 3);
+
+    // 3. Shutdown handler stops scheduler timer cleanly
+    const exitCodes: number[] = [];
+    const shutdown = createShutdownHandler({
+      server: {
+        close(cb) {
+          cb?.();
+          return this as never;
+        },
+        closeAllConnections() {},
+      },
+      closeDatabase: async () => {},
+      stopAuditVerifyScheduler: () => scheduler.stop(),
+      exit: (code) => exitCodes.push(code),
+      log: () => {},
+      logError: () => {},
+    });
+    await shutdown('SIGTERM');
+    assert.deepEqual(exitCodes, [0]);
+
+    mock.timers.tick(10_000);
+    await new Promise<void>((r) => setImmediate(r));
+    assert.equal(callCount, 3);
+
+    const rawLogText = logChunks.join('');
+    assert.equal(rawLogText.includes('audit-secret'), false);
+    assert.equal(rawLogText.includes('postgresql://'), false);
+
+    const entries = rawLogText
+      .split(/\r?\n/)
+      .filter((line) => line.trim().length > 0)
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    assert.equal(entries.length, 3);
+    assert.equal(entries[0]?.event, 'audit_verify_completed');
+    assert.equal(entries[0]?.isValid, true);
+    assert.equal(entries[0]?.checkedCount, '10');
+    assert.equal(entries[1]?.level, 60);
+    assert.equal(entries[1]?.event, 'audit_verify_tamper_detected');
+    assert.equal(entries[1]?.isValid, false);
+    assert.equal(entries[1]?.brokenSequence, '9');
+    assert.equal(entries[2]?.level, 50);
+    assert.equal(entries[2]?.event, 'audit_verify_failed');
+    assert.deepEqual(entries[2]?.err, { name: 'AuditVerifyConnectionError', code: '08006' });
   });
 });

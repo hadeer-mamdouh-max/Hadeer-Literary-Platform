@@ -23,6 +23,7 @@ import {
 import {
   hashPassword,
   runDummyPasswordVerification,
+  validatePasswordPolicy,
   verifyPassword,
 } from '../src/security/password.js';
 import {
@@ -53,14 +54,27 @@ import {
 } from '../src/security/totp.js';
 
 describe('Batch C Auth Cryptography, TOTP, Email Normalization & Rate-Limit Keys', () => {
-  it('exports exactly the 5 required AUTH_AUDIT_EVENTS constants', () => {
+  it('exports all 8 AUTH_AUDIT_EVENTS constants including Batch C auth and p4_3 break-glass events', () => {
     assert.deepEqual(Object.values(AUTH_AUDIT_EVENTS), [
       'auth.login.succeeded',
       'auth.login.failed',
       'auth.totp.enabled',
       'auth.totp.disabled',
       'auth.session.revoked',
+      'auth.breakglass.password_reset',
+      'auth.breakglass.totp_disabled',
+      'auth.breakglass.sessions_revoked',
     ]);
+  });
+
+  it('validates staff/owner credential password policy without echoing secrets', () => {
+    assert.doesNotThrow(() => validatePasswordPolicy('Valid-Strong-Password#2026'));
+    for (const bad of ['', '   ', 'short-11-ch', 'has\0nul-byte-1234', 'a'.repeat(1025)]) {
+      assert.throws(
+        () => validatePasswordPolicy(bad),
+        (err: unknown) => err instanceof Error && (bad.length === 0 || !err.message.includes(bad))
+      );
+    }
   });
 
   it('normalizes emails with trim and lowercase only (no provider-specific dot/plus rewrites)', () => {

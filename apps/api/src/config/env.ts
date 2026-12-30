@@ -22,6 +22,7 @@ export interface ValidatedBootEnv {
   readonly totpEncryptionKeyPrevious?: Buffer;
   readonly trustProxy: ExpressTrustProxySetting;
   readonly authPurgeIntervalMs: number;
+  readonly auditVerifyIntervalMs: number;
 }
 
 const VALID_NODE_ENVS = new Set<NodeEnv>(['development', 'test', 'production']);
@@ -31,6 +32,8 @@ const MAX_TRUST_PROXY_HOPS = 32;
 const DEFAULT_CORS_ORIGIN = 'http://localhost:3000';
 export const DEFAULT_AUTH_PURGE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 export const MAX_AUTH_PURGE_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
+export const DEFAULT_AUDIT_VERIFY_INTERVAL_MS = 60 * 60 * 1000;
+export const MAX_AUDIT_VERIFY_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const TOTP_KEY_BYTES = 32;
 
@@ -131,7 +134,7 @@ function validatePort(rawPort: string | undefined): number {
   return parsed;
 }
 
-function validateDatabaseUrl(rawUrl: string | undefined): string {
+export function validateDatabaseUrl(rawUrl: string | undefined): string {
   if (rawUrl === undefined || rawUrl.trim().length === 0) {
     throw new Error('Missing DATABASE_URL environment variable.');
   }
@@ -302,29 +305,58 @@ export function resolveCorsOrigin(env: NodeJS.ProcessEnv = process.env): string 
   return validateCorsOrigin(env.CORS_ORIGIN);
 }
 
-export function validateAuthPurgeIntervalMs(
+function validateSchedulerIntervalMs(
   rawInterval: string | undefined,
-  nodeEnv: NodeEnv
+  nodeEnv: NodeEnv,
+  envName: string,
+  defaultMs: number,
+  maxMs: number
 ): number {
   if (rawInterval === undefined) {
-    return nodeEnv === 'test' ? 0 : DEFAULT_AUTH_PURGE_INTERVAL_MS;
+    return nodeEnv === 'test' ? 0 : defaultMs;
   }
 
   const trimmed = rawInterval.trim();
   if (!/^\d+$/.test(trimmed)) {
     throw new Error(
-      `Invalid AUTH_PURGE_INTERVAL_MS: expected 0 (disabled) or an integer up to ${MAX_AUTH_PURGE_INTERVAL_MS} ms.`
+      `Invalid ${envName}: expected 0 (disabled) or an integer up to ${maxMs} ms.`
     );
   }
 
   const parsed = Number(trimmed);
-  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_AUTH_PURGE_INTERVAL_MS) {
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > maxMs) {
     throw new Error(
-      `Invalid AUTH_PURGE_INTERVAL_MS: expected 0 (disabled) or an integer up to ${MAX_AUTH_PURGE_INTERVAL_MS} ms.`
+      `Invalid ${envName}: expected 0 (disabled) or an integer up to ${maxMs} ms.`
     );
   }
 
   return parsed;
+}
+
+export function validateAuthPurgeIntervalMs(
+  rawInterval: string | undefined,
+  nodeEnv: NodeEnv
+): number {
+  return validateSchedulerIntervalMs(
+    rawInterval,
+    nodeEnv,
+    'AUTH_PURGE_INTERVAL_MS',
+    DEFAULT_AUTH_PURGE_INTERVAL_MS,
+    MAX_AUTH_PURGE_INTERVAL_MS
+  );
+}
+
+export function validateAuditVerifyIntervalMs(
+  rawInterval: string | undefined,
+  nodeEnv: NodeEnv
+): number {
+  return validateSchedulerIntervalMs(
+    rawInterval,
+    nodeEnv,
+    'AUDIT_VERIFY_INTERVAL_MS',
+    DEFAULT_AUDIT_VERIFY_INTERVAL_MS,
+    MAX_AUDIT_VERIFY_INTERVAL_MS
+  );
 }
 
 /**
@@ -346,5 +378,6 @@ export function validateBootEnv(env: NodeJS.ProcessEnv = process.env): Validated
     ),
     trustProxy: parseTrustProxy(env.TRUST_PROXY),
     authPurgeIntervalMs: validateAuthPurgeIntervalMs(env.AUTH_PURGE_INTERVAL_MS, nodeEnv),
+    auditVerifyIntervalMs: validateAuditVerifyIntervalMs(env.AUDIT_VERIFY_INTERVAL_MS, nodeEnv),
   };
 }

@@ -1,6 +1,7 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
+import { PassThrough } from 'node:stream';
 import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -9,15 +10,17 @@ import type { Express } from 'express';
 import { AUTH_AUDIT_EVENTS, normalizeEmail } from '@hadeer/types';
 import { closeDb, getPool, purgeExpiredAuthRecords, verifyAuditLedgerInternal } from '@hadeer/db';
 import { createApp } from '../../src/app.js';
+import { runAdminCredentialCli } from '../../src/cli/admin-credential-cli.js';
 import { CSRF_COOKIE_NAME, MFA_CHALLENGE_COOKIE_NAME } from '../../src/auth/cookies.js';
 import { issueCsrfToken } from '../../src/middleware/csrf.js';
 import {
   createSessionRecord,
   touchAndLoadActiveSession,
   updateSessionCsrfTokenHash,
+  upsertPendingTotpEnrollment,
 } from '../../src/repositories/auth.repository.js';
 import { decryptTotpSecret, encryptTotpSecret } from '../../src/security/encryption.js';
-import { hashPassword } from '../../src/security/password.js';
+import { hashPassword, verifyPassword } from '../../src/security/password.js';
 import { hashOpaqueToken } from '../../src/security/tokens.js';
 import {
   generateTotpCode,
@@ -744,14 +747,282 @@ describe('PostgreSQL 16 Batch C Authentication, Hardening (FIX 1-12) & T2 Integr
     const purgeResult = await purgeExpiredAuthRecords(runtimePool);
     assert.ok(purgeResult.deletedRateLimitAttempts >= 1);
 
-    // All 5 auth events recorded & ledger hash-chain verified
+    // All 5 Batch C interactive auth events recorded & ledger hash-chain verified
     const auditActionsRes = await runtimePool.query<{ action: string }>(
       `SELECT DISTINCT action FROM public.audit_ledger ORDER BY action ASC`
     );
     const observedActions = new Set(auditActionsRes.rows.map((r) => r.action));
-    for (const expectedAction of Object.values(AUTH_AUDIT_EVENTS)) {
+    for (const expectedAction of [
+      AUTH_AUDIT_EVENTS.LOGIN_SUCCEEDED,
+      AUTH_AUDIT_EVENTS.LOGIN_FAILED,
+      AUTH_AUDIT_EVENTS.TOTP_ENABLED,
+      AUTH_AUDIT_EVENTS.TOTP_DISABLED,
+      AUTH_AUDIT_EVENTS.SESSION_REVOKED,
+    ]) {
       assert.ok(observedActions.has(expectedAction), `Expected audit event ${expectedAction}`);
     }
+    const verification = await verifyAuditLedgerInternal(runtimePool);
+    assert.equal(verification.isValid, true);
+  });
+
+  it('Bootstrap & admin:set-password: provisions singleton platform_owner initial Argon2id credential cleanly', async () => {
+    const migratorPool = getPool(migratorUrl);
+    const runtimePool = getPool();
+    const rawBootstrap = readFileSync(
+      resolve(DB_PACKAGE_DIR, 'sql/bootstrap_platform_owner.sql'),
+      'utf8'
+    );
+    const doBlockMatch = /DO \$\$[\s\S]*?\$\$;/m.exec(rawBootstrap);
+    assert.ok(doBlockMatch);
+
+    const client = await migratorPool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`SELECT pg_catalog.set_config('app.bootstrap_owner_email', $1, true)`, [
+        'Bootstrap.Owner@Example.COM',
+      ]);
+      await client.query(doBlockMatch[0]);
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    const ownerRow = await runtimePool.query<{ id: string; password_hash: string | null }>(
+      `SELECT u.id, u.password_hash
+       FROM public.platform_owner po
+       JOIN public.users u ON u.id = po.user_id`
+    );
+    assert.equal(ownerRow.rows.length, 1);
+    assert.equal(ownerRow.rows[0]?.password_hash, null);
+    const ownerUserId = ownerRow.rows[0]!.id;
+
+    // Initial login before admin:set-password fails closed
+    await assert.rejects(() =>
+      loginWithPassword('bootstrap.owner@example.com', 'InitialOwnerPass#2026', {
+        ipAddress: '198.51.100.120',
+        userAgent: 'bootstrap-test',
+      })
+    );
+
+    const makeIo = (passwordInput: string) => {
+      const stdin = new PassThrough();
+      stdin.end(`${passwordInput}\n`);
+      return {
+        stdin,
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+      };
+    };
+
+    const initResult = await runAdminCredentialCli(
+      'set-password',
+      ['--email', 'bootstrap.owner@example.com', '--yes'],
+      makeIo('InitialOwnerPass#2026')
+    );
+    assert.equal(initResult.executed, true);
+    assert.equal(initResult.userId, ownerUserId);
+
+    const updatedOwnerRes = await runtimePool.query<{ password_hash: string | null }>(
+      `SELECT password_hash FROM public.users WHERE id = $1`,
+      [ownerUserId]
+    );
+    const storedHash = updatedOwnerRes.rows[0]?.password_hash;
+    assert.ok(storedHash);
+    assert.match(storedHash, /^\$argon2id\$v=19\$m=65536,t=3,p=1\$/);
+    assert.equal(await verifyPassword('InitialOwnerPass#2026', storedHash), true);
+
+    // Repeating initial provisioning must reject once password_hash is already set
+    await assert.rejects(
+      () =>
+        runAdminCredentialCli(
+          'set-password',
+          ['--email', 'bootstrap.owner@example.com', '--yes'],
+          makeIo('AnotherStrongPass#2026')
+        ),
+      /already has an initialized password_hash/i
+    );
+
+    // Singleton Platform Owner can now authenticate successfully
+    const ownerLogin = await loginWithPassword(
+      'bootstrap.owner@example.com',
+      'InitialOwnerPass#2026',
+      { ipAddress: '198.51.100.121', userAgent: 'bootstrap-test' }
+    );
+    assert.equal(ownerLogin.status, 'AUTHENTICATED');
+    assert.equal(ownerLogin.principal.userId, ownerUserId);
+
+    // Singleton platform_owner constraint remains intact
+    await assert.rejects(
+      () =>
+        migratorPool.query(
+          `INSERT INTO public.platform_owner (id, user_id) VALUES (TRUE, $1)`,
+          [randomUUID()]
+        ),
+      (err: unknown) => ['23505', '23503'].includes(String((err as { code?: string }).code))
+    );
+  });
+
+  it('p4_3 E2E (admin:mfa-reset): resets password with Argon2id, clears TOTP/step/pending state, revokes sessions, logs 3 breakglass events, and allows MFA-free login', async () => {
+    const runtimePool = getPool();
+    const staffUserId = randomUUID();
+    const staffEmail = `breakglass.${staffUserId}@example.com`;
+    const oldPassword = 'OldStaffPassword#2026';
+    const newPassword = 'ResetBreakglassPass#2026';
+    const oldHash = await hashPassword(oldPassword);
+
+    await runtimePool.query(
+      `INSERT INTO public.users (id, email, password_hash, user_type, account_status)
+       VALUES ($1, $2, $3, 'STAFF', 'ACTIVE')`,
+      [staffUserId, staffEmail, oldHash]
+    );
+    await runtimePool.query(
+      `INSERT INTO public.user_roles (user_id, role_id)
+       SELECT $1, r.id FROM public.roles r WHERE r.name = 'ADMIN'`,
+      [staffUserId]
+    );
+
+    const s1 = await loginWithPassword(staffEmail, oldPassword, {
+      ipAddress: '198.51.100.130',
+      userAgent: 'staff-session-1',
+    });
+    const s2 = await loginWithPassword(staffEmail, oldPassword, {
+      ipAddress: '198.51.100.131',
+      userAgent: 'staff-session-2',
+    });
+    assert.equal(s1.status, 'AUTHENTICATED');
+    assert.equal(s2.status, 'AUTHENTICATED');
+
+    const enrolled = await enrollTotp(staffUserId, { currentKey: TEST_TOTP_KEY });
+    const activated = await activateTotp(
+      staffUserId,
+      s1.principal.sessionId,
+      generateTotpCode(enrolled.manualEntryKey),
+      { currentKey: TEST_TOTP_KEY },
+      { ipAddress: '198.51.100.130', userAgent: 'staff-session-1' }
+    );
+    assert.equal('totpEnabled' in activated && activated.totpEnabled, true);
+
+    // Seed a third live session + residual pending enrollment cipher to ensure both are cleared
+    const extraToken = 'breakglass-extra-session-token';
+    await createSessionRecord(runtimePool, {
+      userId: staffUserId,
+      tokenHash: hashOpaqueToken(extraToken),
+      csrfTokenHash: hashOpaqueToken('csrf-extra'),
+      authenticationLevel: 'mfa',
+      ipAddress: '198.51.100.130',
+      userAgent: 'staff-session-3',
+    });
+    await upsertPendingTotpEnrollment(
+      runtimePool,
+      staffUserId,
+      encryptTotpSecret(enrolled.manualEntryKey, TEST_TOTP_KEY)
+    );
+
+    const makeIo = (pw: string) => {
+      const stdin = new PassThrough();
+      stdin.end(`${pw}\n`);
+      return { stdin, stdout: new PassThrough(), stderr: new PassThrough() };
+    };
+
+    // Dry run without --yes mutates zero DB rows
+    const preview = await runAdminCredentialCli('mfa-reset', ['--email', staffEmail], makeIo(newPassword));
+    assert.equal(preview.executed, false);
+
+    // Execute break-glass reset
+    const resetResult = await runAdminCredentialCli(
+      'mfa-reset',
+      ['--email', staffEmail, '--yes'],
+      makeIo(newPassword)
+    );
+    assert.equal(resetResult.executed, true);
+    assert.ok(resetResult.revokedSessionCount >= 2);
+
+    // Check password hash updated with same Argon2id parameters & TOTP cleared
+    const userAfter = await runtimePool.query<{
+      password_hash: string | null;
+      totp_secret_encrypted: string | null;
+    }>(`SELECT password_hash, totp_secret_encrypted FROM public.users WHERE id = $1`, [
+      staffUserId,
+    ]);
+    const resetHash = userAfter.rows[0]?.password_hash;
+    assert.ok(resetHash);
+    assert.notEqual(resetHash, oldHash);
+    assert.match(resetHash, /^\$argon2id\$v=19\$m=65536,t=3,p=1\$/);
+    assert.equal(await verifyPassword(newPassword, resetHash), true);
+    assert.equal(await verifyPassword(oldPassword, resetHash), false);
+    assert.equal(userAfter.rows[0]?.totp_secret_encrypted, null);
+
+    // Check user_totp_state completely cleared
+    const totpStateAfter = await runtimePool.query<{
+      pending_secret_encrypted: string | null;
+      pending_expires_at: Date | null;
+      last_verified_step: string | null;
+      enabled_at: Date | null;
+    }>(
+      `SELECT pending_secret_encrypted, pending_expires_at, last_verified_step, enabled_at
+       FROM public.user_totp_state WHERE user_id = $1`,
+      [staffUserId]
+    );
+    assert.deepEqual(totpStateAfter.rows[0], {
+      pending_secret_encrypted: null,
+      pending_expires_at: null,
+      last_verified_step: null,
+      enabled_at: null,
+    });
+
+    // Check all live sessions revoked
+    assert.equal(
+      await touchAndLoadActiveSession(runtimePool, hashOpaqueToken(s1.rawSessionToken)),
+      null
+    );
+    assert.equal(
+      await touchAndLoadActiveSession(runtimePool, hashOpaqueToken(extraToken)),
+      null
+    );
+
+    // Log in with new password -> succeeds immediately without MFA_REQUIRED
+    const postResetLogin = await loginWithPassword(staffEmail, newPassword, {
+      ipAddress: '198.51.100.132',
+      userAgent: 'post-reset-login',
+    });
+    assert.equal(postResetLogin.status, 'AUTHENTICATED');
+    assert.equal(postResetLogin.totpEnabled, false);
+
+    // Verify all 3 auth.breakglass.* events in audit_ledger & intact hash chain
+    const bgAuditRes = await runtimePool.query<{
+      action: string;
+      payload_snapshot: Record<string, unknown>;
+    }>(
+      `SELECT action, payload_snapshot FROM public.audit_ledger
+       WHERE entity_type = 'user' AND entity_id = $1
+       ORDER BY sequence_number ASC`,
+      [staffUserId]
+    );
+    const bgRowsByAction = new Map(bgAuditRes.rows.map((r) => [r.action, r.payload_snapshot]));
+    for (const action of [
+      AUTH_AUDIT_EVENTS.BREAKGLASS_PASSWORD_RESET,
+      AUTH_AUDIT_EVENTS.BREAKGLASS_TOTP_DISABLED,
+      AUTH_AUDIT_EVENTS.BREAKGLASS_SESSIONS_REVOKED,
+    ]) {
+      const payload = bgRowsByAction.get(action);
+      assert.ok(payload, `Missing ${action} audit event`);
+      assert.equal(typeof payload.operatorUsername, 'string');
+      assert.ok(
+        (payload.operatorUsername as string).length > 0 &&
+          (payload.operatorUsername as string).length <= 128
+      );
+      assert.equal(typeof payload.operatorHostname, 'string');
+      assert.ok(
+        (payload.operatorHostname as string).length > 0 &&
+          (payload.operatorHostname as string).length <= 128
+      );
+      assert.equal(typeof payload.executedAt, 'string');
+      assert.equal(Number.isNaN(Date.parse(payload.executedAt as string)), false);
+    }
+
     const verification = await verifyAuditLedgerInternal(runtimePool);
     assert.equal(verification.isValid, true);
   });
