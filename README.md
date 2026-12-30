@@ -120,7 +120,11 @@ npm run build
 PostgreSQL SQL cannot compute Argon2id hashes directly, so initial Platform Owner / staff credential setup follows two strictly ordered steps:
 
 1. Provision the singleton owner / staff record (`password_hash = NULL`) via `psql`:
+   ```powershell
+   & "C:\Program Files\PostgreSQL\16\bin\psql.exe" $env:MIGRATION_DATABASE_URL -v owner_email='replace-with-real-owner-email' -f packages/db/sql/bootstrap_platform_owner.sql
+   ```
    ```bash
+   # bash / POSIX
    psql "$MIGRATION_DATABASE_URL" -v owner_email='replace-with-real-owner-email' -f packages/db/sql/bootstrap_platform_owner.sql
    ```
 2. Set the initial Argon2id password via `stdin` (rejects accounts that already have a `password_hash`; requires `--yes` to mutate):
@@ -131,10 +135,10 @@ PostgreSQL SQL cannot compute Argon2id hashes directly, so initial Platform Owne
 
 ### Emergency Break-Glass MFA & Password Reset (`admin:mfa-reset`)
 
-Server-side host CLI only (zero HTTP route), connecting via `DATABASE_URL` (`app` role). Atomically hashes the new password from `stdin` with Argon2id, updates `users.password_hash`, disables TOTP (`totp_secret_encrypted`, `last_verified_step`, pending enrollment state), revokes all live sessions, and records `auth.breakglass.password_reset`, `auth.breakglass.totp_disabled`, and `auth.breakglass.sessions_revoked` in `audit_ledger`:
+Server-side host CLI only (zero HTTP route), connecting via `DATABASE_URL` (`app` role). Targets only eligible `ACTIVE` `STAFF` accounts (`READER`, `SUSPENDED`, `DEACTIVATED`, and `PENDING_VERIFICATION` accounts are rejected without altering or reactivating account status). Atomically hashes the new password from `stdin` with Argon2id, updates `users.password_hash`, disables TOTP (`totp_secret_encrypted`, `last_verified_step`, pending enrollment state), revokes all live sessions, and records `auth.breakglass.password_reset`, `auth.breakglass.totp_disabled`, and `auth.breakglass.sessions_revoked` in `audit_ledger`:
 
 ```bash
-# Preview target and planned actions without writing (no --yes)
+# Preview target and planned actions without writing (no --yes; exits 0 on valid preview)
 npm run admin:mfa-reset -- --email staff@example.com
 
 # Execute break-glass reset interactively (TTY echo suppressed) or from piped stdin

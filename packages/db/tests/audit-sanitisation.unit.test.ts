@@ -205,4 +205,72 @@ describe('AIR-09 Centralized Audit Payload Sanitisation', () => {
       );
     }
   });
+
+  it('strips dynamic credential/secret suffix variants recursively while preserving allowlisted metadata', () => {
+    const input = {
+      userPassword: 'pw-1',
+      oldPassword: 'pw-2',
+      confirmPassword: 'pw-3',
+      secretKey: 'sk-1',
+      apiSecret: 'as-1',
+      accessKey: 'ak-1',
+      tokenType: 'bearer',
+      tokenCount: 3,
+      sessionId: 'sess-789',
+      stage: 'mfa_setup',
+      reason: 'breakglass_cli',
+      role: 'OWNER',
+      entityId: 'entity-1',
+      msg: 'safe_vector_message',
+      nested: {
+        userPassword: 'nested-pw',
+        old_password: 'nested-old-pw',
+        confirm_password: 'nested-confirm-pw',
+        secret_key: 'nested-sk',
+        'api-secret': 'nested-as',
+        access_key: 'nested-ak',
+        tokenType: 'csrf',
+        tokenCount: 1,
+        sessionId: 'sess-nested',
+        stage: 'verify',
+        reason: 'unit_test',
+        role: 'STAFF',
+        entityId: 'entity-2',
+      },
+      items: [
+        {
+          userPassword: 'item-pw',
+          secretKey: 'item-sk',
+          tokenType: 'recovery',
+          reason: 'item_safe',
+        },
+      ],
+    };
+
+    expect(sanitizeAuditPayload(input)).toEqual({
+      tokenType: 'bearer',
+      tokenCount: 3,
+      sessionId: 'sess-789',
+      stage: 'mfa_setup',
+      reason: 'breakglass_cli',
+      role: 'OWNER',
+      entityId: 'entity-1',
+      msg: 'safe_vector_message',
+      nested: {
+        tokenType: 'csrf',
+        tokenCount: 1,
+        sessionId: 'sess-nested',
+        stage: 'verify',
+        reason: 'unit_test',
+        role: 'STAFF',
+        entityId: 'entity-2',
+      },
+      items: [
+        {
+          tokenType: 'recovery',
+          reason: 'item_safe',
+        },
+      ],
+    });
+  });
 });

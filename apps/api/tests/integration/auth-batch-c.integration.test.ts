@@ -992,16 +992,36 @@ describe('PostgreSQL 16 Batch C Authentication, Hardening (FIX 1-12) & T2 Integr
     assert.equal(postResetLogin.totpEnabled, false);
 
     // Verify all 3 auth.breakglass.* events in audit_ledger & intact hash chain
-    const bgAuditRes = await runtimePool.query<{ action: string }>(
-      `SELECT action FROM public.audit_ledger
+    const bgAuditRes = await runtimePool.query<{
+      action: string;
+      payload_snapshot: Record<string, unknown>;
+    }>(
+      `SELECT action, payload_snapshot FROM public.audit_ledger
        WHERE entity_type = 'user' AND entity_id = $1
        ORDER BY sequence_number ASC`,
       [staffUserId]
     );
-    const bgActions = new Set(bgAuditRes.rows.map((r) => r.action));
-    assert.equal(bgActions.has(AUTH_AUDIT_EVENTS.BREAKGLASS_PASSWORD_RESET), true);
-    assert.equal(bgActions.has(AUTH_AUDIT_EVENTS.BREAKGLASS_TOTP_DISABLED), true);
-    assert.equal(bgActions.has(AUTH_AUDIT_EVENTS.BREAKGLASS_SESSIONS_REVOKED), true);
+    const bgRowsByAction = new Map(bgAuditRes.rows.map((r) => [r.action, r.payload_snapshot]));
+    for (const action of [
+      AUTH_AUDIT_EVENTS.BREAKGLASS_PASSWORD_RESET,
+      AUTH_AUDIT_EVENTS.BREAKGLASS_TOTP_DISABLED,
+      AUTH_AUDIT_EVENTS.BREAKGLASS_SESSIONS_REVOKED,
+    ]) {
+      const payload = bgRowsByAction.get(action);
+      assert.ok(payload, `Missing ${action} audit event`);
+      assert.equal(typeof payload.operatorUsername, 'string');
+      assert.ok(
+        (payload.operatorUsername as string).length > 0 &&
+          (payload.operatorUsername as string).length <= 128
+      );
+      assert.equal(typeof payload.operatorHostname, 'string');
+      assert.ok(
+        (payload.operatorHostname as string).length > 0 &&
+          (payload.operatorHostname as string).length <= 128
+      );
+      assert.equal(typeof payload.executedAt, 'string');
+      assert.equal(Number.isNaN(Date.parse(payload.executedAt as string)), false);
+    }
 
     const verification = await verifyAuditLedgerInternal(runtimePool);
     assert.equal(verification.isValid, true);

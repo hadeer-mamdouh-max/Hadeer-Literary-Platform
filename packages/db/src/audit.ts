@@ -131,8 +131,62 @@ export const AUDIT_DENIED_PAYLOAD_KEYS = new Set<string>([
   'token',
 ]);
 
+/**
+ * Exact normalized keys that are legitimate non-secret audit metadata and must remain
+ * intact even if their names end with a denied credential suffix (e.g., `tokenType`, `tokenCount`).
+ */
+export const AUDIT_SAFE_METADATA_ALLOWLIST = new Set<string>([
+  'tokentype',
+  'tokencount',
+  'sessionid',
+  'stage',
+  'reason',
+  'role',
+  'entityid',
+  'msg',
+]);
+
+/**
+ * Normalized credential/secret suffixes caught dynamically across camelCase, snake_case, and
+ * kebab-case when not explicitly allowlisted above (e.g., `userPassword`, `secretKey`, `apiSecret`).
+ */
+export const AUDIT_DENIED_PAYLOAD_SUFFIXES: readonly string[] = [
+  'password',
+  'passwordhash',
+  'passwd',
+  'passphrase',
+  'secret',
+  'secretkey',
+  'token',
+  'tokenhash',
+  'apikey',
+  'accesskey',
+  'privatekey',
+  'signingkey',
+  'encryptionkey',
+  'masterkey',
+  'cookie',
+  'credential',
+  'credentials',
+  'recoverycode',
+  'recoverycodes',
+  'backupcode',
+  'backupcodes',
+];
+
 function normalizeAuditPayloadKey(key: string): string {
   return key.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+}
+
+export function isDeniedAuditPayloadKey(key: string): boolean {
+  const normalized = normalizeAuditPayloadKey(key);
+  if (AUDIT_DENIED_PAYLOAD_KEYS.has(normalized)) {
+    return true;
+  }
+  if (AUDIT_SAFE_METADATA_ALLOWLIST.has(normalized)) {
+    return false;
+  }
+  return AUDIT_DENIED_PAYLOAD_SUFFIXES.some((suffix) => normalized.endsWith(suffix));
 }
 
 function sanitizeAuditValue(value: unknown, seen: WeakSet<object>): unknown {
@@ -165,7 +219,7 @@ function sanitizeAuditValue(value: unknown, seen: WeakSet<object>): unknown {
     const sanitizedObject: Record<string, unknown> = {};
 
     for (const [key, entryValue] of Object.entries(source)) {
-      if (AUDIT_DENIED_PAYLOAD_KEYS.has(normalizeAuditPayloadKey(key))) {
+      if (isDeniedAuditPayloadKey(key)) {
         continue;
       }
 

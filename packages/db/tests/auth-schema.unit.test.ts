@@ -103,10 +103,16 @@ describe('Batch C Auth Schema, Migration 0007, and Shared Contracts', () => {
     expect(rootPkg.engines?.node).toBe('>=24.7.0');
     expect(rootPkg.scripts?.['maintenance:purge']).toBeTruthy();
     expect(rootPkg.scripts?.['admin:mfa-reset']).toBe(
-      'npm run admin:mfa-reset --workspace=@hadeer/api'
+      'node apps/api/dist/cli/admin-mfa-reset.js'
+    );
+    expect(rootPkg.scripts?.['admin:mfa-reset:dev']).toBe(
+      'node --import tsx apps/api/src/cli/admin-mfa-reset.ts'
     );
     expect(rootPkg.scripts?.['admin:set-password']).toBe(
-      'npm run admin:set-password --workspace=@hadeer/api'
+      'node apps/api/dist/cli/admin-set-password.js'
+    );
+    expect(rootPkg.scripts?.['admin:set-password:dev']).toBe(
+      'node --import tsx apps/api/src/cli/admin-set-password.ts'
     );
 
     const envExample = readFileSync(resolve(REPO_ROOT, '.env.example'), 'utf8');

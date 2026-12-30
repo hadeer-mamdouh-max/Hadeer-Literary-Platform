@@ -12,6 +12,7 @@
  *   - Requires `--yes` before executing any database mutation.
  */
 
+import * as os from 'node:os';
 import { appendAuditEvent, closeDb, getPool } from '@hadeer/db';
 import { AUTH_AUDIT_EVENTS, normalizeEmail } from '@hadeer/types';
 import { assertArgon2Supported, loadEnv, validateDatabaseUrl } from '../config/env.js';
@@ -280,6 +281,60 @@ export interface AdminCredentialCliResult {
   readonly revokedSessionCount: number;
 }
 
+export interface BreakglassOperatorMetadata {
+  readonly operatorUsername: string;
+  readonly operatorHostname: string;
+  readonly executedAt: string;
+}
+
+const MAX_OPERATOR_METADATA_LENGTH = 128;
+
+function sanitizeOperatorMetadataValue(raw: string | undefined | null): string {
+  if (typeof raw !== 'string') {
+    return 'unknown';
+  }
+  let cleaned = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f && !(code >= 0x80 && code <= 0x9f)) {
+      cleaned += raw[i];
+    }
+  }
+  const trimmed = cleaned.trim().slice(0, MAX_OPERATOR_METADATA_LENGTH);
+  return trimmed.length > 0 ? trimmed : 'unknown';
+}
+
+export function resolveBreakglassOperatorMetadata(options?: {
+  userInfo?: () => { username: string };
+  hostname?: () => string;
+  env?: NodeJS.ProcessEnv;
+  now?: () => Date;
+}): BreakglassOperatorMetadata {
+  const env = options?.env ?? process.env;
+  let rawUsername: string | undefined;
+  try {
+    rawUsername = (options?.userInfo ?? os.userInfo)().username;
+  } catch {
+    rawUsername = undefined;
+  }
+  if (!rawUsername || sanitizeOperatorMetadataValue(rawUsername) === 'unknown') {
+    rawUsername = env.USER ?? env.USERNAME ?? 'unknown';
+  }
+
+  let rawHostname: string | undefined;
+  try {
+    rawHostname = (options?.hostname ?? os.hostname)();
+  } catch {
+    rawHostname = undefined;
+  }
+
+  return {
+    operatorUsername: sanitizeOperatorMetadataValue(rawUsername),
+    operatorHostname: sanitizeOperatorMetadataValue(rawHostname),
+    executedAt: (options?.now ?? (() => new Date()))().toISOString(),
+  };
+}
+
 export async function runAdminCredentialCli(
   mode: AdminCredentialCliMode,
   argv: readonly string[],
@@ -332,6 +387,7 @@ export async function runAdminCredentialCli(
     const lockedUser = validateTargetEligibility(await lockAuthUserById(tx, eligibleUser.id), mode);
 
     if (mode === 'mfa-reset') {
+      const operatorMetadata = resolveBreakglassOperatorMetadata();
       await updateUserPasswordHash(tx, lockedUser.id, passwordHash);
       await disableTotpForUser(tx, lockedUser.id);
       const revokedSessionIds = await revokeAllActiveUserSessions(tx, lockedUser.id);
@@ -347,6 +403,7 @@ export async function runAdminCredentialCli(
         payloadSnapshot: {
           reason: 'breakglass_cli',
           isPlatformOwner: lockedUser.isPlatformOwner,
+          ...operatorMetadata,
         },
       });
 
@@ -359,6 +416,7 @@ export async function runAdminCredentialCli(
         payloadSnapshot: {
           reason: 'breakglass_cli',
           method: 'totp',
+          ...operatorMetadata,
         },
       });
 
@@ -371,6 +429,7 @@ export async function runAdminCredentialCli(
         payloadSnapshot: {
           reason: 'breakglass_cli',
           revokedSessionCount,
+          ...operatorMetadata,
         },
       });
       return;
@@ -404,10 +463,7 @@ export async function runAdminCredentialCli(
 
 export async function runAdminCredentialCliMain(mode: AdminCredentialCliMode): Promise<void> {
   try {
-    const result = await runAdminCredentialCli(mode, process.argv.slice(2));
-    if (!result.executed) {
-      process.exitCode = 1;
-    }
+    await runAdminCredentialCli(mode, process.argv.slice(2));
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unexpected failure';
     const sanitized = message
